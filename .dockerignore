@@ -1,0 +1,15 @@
+node_modules
+**/node_modules
+dist
+**/dist
+.env
+.env.*
+*.key
+*.sqlite
+*.sqlite3
+data/
+backend/data/
+.git
+.gitignore
+coverage
+*.log
