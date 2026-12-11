@@ -1,6 +1,14 @@
 import type { BotCommand } from '../data/models.js';
 import type { CommandModule } from './commandModule.js';
 import { BlackjackCommandModule } from '../commands/blackjack/blackjackCommand.js';
+import {
+  NekoBuffCheckCommandModule,
+  NekoUseGusanitoCommandModule,
+  NekoUseLinternaCommandModule,
+  NekoUseScrollCommandModule,
+  NekoUseVidaCommandModule,
+} from '../commands/buffs/buffsCommand.js';
+import { ChopCommandModule } from '../commands/chop/chopCommand.js';
 import { ClaimCommandModule } from '../commands/claim/claimCommand.js';
 import { CollectCommandModule } from '../commands/collect/collectCommand.js';
 import { CrimeCommandModule } from '../commands/crime/crimeCommand.js';
@@ -125,6 +133,12 @@ export function createDefaultCommandRegistry(): CommandRegistry {
     .register(new CrimeCommandModule())
     .register(new PetCommandModule())
     .register(new MissionsCommandModule())
+    .register(new NekoBuffCheckCommandModule())
+    .register(new NekoUseScrollCommandModule())
+    .register(new NekoUseGusanitoCommandModule())
+    .register(new NekoUseLinternaCommandModule())
+    .register(new NekoUseVidaCommandModule())
+    .register(new ChopCommandModule())
     .register(new SpacemanCommandModule())
     .register(new BlackjackCommandModule())
     .register(new FootballCommandModule())

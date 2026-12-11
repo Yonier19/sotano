@@ -244,12 +244,23 @@ export interface DiagnosticIncident {
   sample?: Record<string, unknown>;
 }
 
+export interface CaptchaButtonSnapshot {
+  label: string;
+  customId?: string;
+  style?: number;
+  disabled?: boolean;
+  emoji?: string;
+}
+
 export interface CaptchaAlert {
   accountId: string;
   alias: string;
   channelId: string;
   messageId: string;
   excerpt: string;
+  fullText?: string;
+  imageUrl?: string | null;
+  buttons?: CaptchaButtonSnapshot[];
   timestamp: number;
 }
 

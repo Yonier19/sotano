@@ -182,12 +182,30 @@ export function useSotanoSocket(): SotanoSocketState {
         if (!pausedCaptchaIdsRef.current.has(acc.id)) {
           toast.error(`Captcha activo en ${acc.alias}`, {
             id: `captcha-${acc.id}`,
-            description: 'La cuenta quedó pausada automáticamente hasta que la reanudes.',
+            description: 'La cuenta quedó pausada automáticamente. Resuélvelo manualmente y reanuda.',
             duration: Infinity,
+            action: {
+              label: 'Reanudar cuenta',
+              onClick: () => {
+                void sotanoApi
+                  .resumeAccountFromCaptcha(acc.id)
+                  .then(() => {
+                    toast.dismiss(`captcha-${acc.id}`);
+                    setCaptchaAlerts((prev) => prev.filter((item) => item.accountId !== acc.id));
+                    toast.success(`Cuenta ${acc.alias} reanudada`);
+                  })
+                  .catch((err) => {
+                    toast.error(
+                      err instanceof Error ? err.message : `Error reanudando ${acc.alias}`,
+                    );
+                  });
+              },
+            },
           });
         }
       } else if (pausedCaptchaIdsRef.current.has(acc.id)) {
         toast.dismiss(`captcha-${acc.id}`);
+        setCaptchaAlerts((prev) => prev.filter((item) => item.accountId !== acc.id));
       }
     }
     pausedCaptchaIdsRef.current = nextPaused;
@@ -270,6 +288,11 @@ export function useSotanoSocket(): SotanoSocketState {
             applyEnvelope(payload);
           } else if (payload.type === 'log') {
             setLogs((prev) => [...prev.slice(-399), payload.entry]);
+            if (payload.entry.metadata?.notification === true) {
+              toast.warning(payload.entry.message, {
+                duration: 10_000,
+              });
+            }
           } else if (payload.type === 'logs:clear') {
             setLogs([]);
           } else if (payload.type === 'schedule:update') {
@@ -287,17 +310,49 @@ export function useSotanoSocket(): SotanoSocketState {
             latestTotalBalanceRef.current = nextTotal;
             pushHistoryPoint(latestCasinoNetRef.current, nextTotal);
           } else if (payload.type === 'captcha:alert') {
+            const alert = payload.alert;
             setCaptchaAlerts((prev) => [
-              payload.alert,
-              ...prev.filter((a) => a.accountId !== payload.alert.accountId),
+              alert,
+              ...prev.filter((a) => a.accountId !== alert.accountId),
             ]);
-            pausedCaptchaIdsRef.current.add(payload.alert.accountId);
+            pausedCaptchaIdsRef.current.add(alert.accountId);
 
-            toast.error(`Captcha detectado en ${payload.alert.alias}`, {
-              id: `captcha-${payload.alert.accountId}`,
+            const detailsParts: string[] = [];
+            if (alert.excerpt) detailsParts.push(alert.excerpt);
+            if (alert.buttons && alert.buttons.length > 0) {
+              detailsParts.push(
+                `Botones: ${alert.buttons.map((b) => b.label).join(' | ')}`,
+              );
+            }
+            if (alert.imageUrl) {
+              detailsParts.push('Imagen de captcha capturada en el aviso superior.');
+            }
+
+            toast.error(`Captcha detectado en ${alert.alias}`, {
+              id: `captcha-${alert.accountId}`,
               description:
-                payload.alert.excerpt || 'Cuenta pausada automáticamente. Resuélvelo y reanuda.',
+                detailsParts.join(' • ') ||
+                'Cuenta pausada automáticamente. Resuélvelo manualmente y reanuda.',
               duration: Infinity,
+              action: {
+                label: 'Reanudar cuenta',
+                onClick: () => {
+                  void sotanoApi
+                    .resumeAccountFromCaptcha(alert.accountId)
+                    .then(() => {
+                      toast.dismiss(`captcha-${alert.accountId}`);
+                      setCaptchaAlerts((prev) =>
+                        prev.filter((item) => item.accountId !== alert.accountId),
+                      );
+                      toast.success(`Cuenta ${alert.alias} reanudada`);
+                    })
+                    .catch((err) => {
+                      toast.error(
+                        err instanceof Error ? err.message : `Error reanudando ${alert.alias}`,
+                      );
+                    });
+                },
+              },
             });
 
             const settings = stateRef.current?.settings;
@@ -305,7 +360,7 @@ export function useSotanoSocket(): SotanoSocketState {
               playCaptchaAlertBeep();
             }
             if (settings?.browserNotificationsEnabled) {
-              showCaptchaBrowserNotification(payload.alert);
+              showCaptchaBrowserNotification(alert);
             }
           }
         } catch {

@@ -37,11 +37,26 @@ export interface DiscordEmbedField {
   value: string;
 }
 
+export interface DiscordEmbedImage {
+  url?: string;
+  proxy_url?: string;
+}
+
 export interface DiscordEmbed {
   title?: string;
   description?: string;
   fields?: DiscordEmbedField[];
   footer?: { text?: string };
+  image?: DiscordEmbedImage;
+  thumbnail?: DiscordEmbedImage;
+}
+
+export interface DiscordAttachment {
+  id?: string;
+  filename?: string;
+  url?: string;
+  proxy_url?: string;
+  content_type?: string;
 }
 
 export interface BotMessage {
@@ -54,6 +69,7 @@ export interface BotMessage {
   content: string;
   embeds?: DiscordEmbed[];
   components?: DiscordActionRow[];
+  attachments?: DiscordAttachment[];
   timestamp?: number;
 }
 
@@ -216,7 +232,7 @@ export class InteractionHelper {
 
     const lower = text.toLowerCase();
     const hasCooldownSignal =
-      /cooldown|espera|vuelve en|puedes volver|wait|try again|reutilizar|todav[ií]a no|a[uú]n no|enfriamiento/.test(
+      /cooldown|espera|vuelve (?:en|a intentar)|puedes volver|podr[aá]s (?:regresar|volver|talar|minar|pescar|usar|intentar|explorar|cometer|trabajar|recolectar)|regresar a (?:las minas|los bosques|pescar)|disponible en|intenta(?:lo)? (?:de nuevo|nuevamente) en|wait|try again|reutilizar|todav[ií]a no|a[uú]n no|enfriamiento/.test(
         lower,
       );
 
@@ -236,7 +252,7 @@ export class InteractionHelper {
       return null;
     }
 
-    // 2. Parse explicit duration units (e.g. "1h 20m 15s", "45 segundos", "2 minutos y 30 segundos")
+    // 2. Parse explicit duration units (e.g. "1h 20m 15s", "(en 14 segundos)", "(en 2 minutos)")
     let totalSec = 0;
     let matchedUnit = false;
 

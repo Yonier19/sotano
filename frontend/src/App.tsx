@@ -247,33 +247,96 @@ export default function App() {
           {/* Persistent Captcha Alert Banner */}
           {socket.captchaAlerts.length > 0 && (
             <div className="border-b border-rose-500/30 bg-rose-950/50">
-              <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 px-4 py-2 sm:px-6">
-                <div className="flex items-center gap-2 text-xs text-rose-200">
-                  <ShieldAlert className="h-4 w-4 shrink-0 text-rose-400" />
-                  <span>
-                    <strong>Captcha detectado</strong> en{' '}
-                    {socket.captchaAlerts.map((a) => a.alias).join(', ')} — pausado automáticamente.
-                  </span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <Button
-                    variant="destructive"
-                    size="sm"
-                    onClick={() => setActiveTab('home')}
+              <div className="mx-auto max-w-7xl space-y-2 px-4 py-2.5 sm:px-6">
+                {socket.captchaAlerts.map((alert) => (
+                  <div
+                    key={alert.accountId}
+                    className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-rose-500/25 bg-rose-950/60 px-3 py-2"
                   >
-                    Ver cuentas
-                  </Button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      socket.captchaAlerts.forEach((a) => socket.dismissCaptchaAlert(a.accountId))
-                    }
-                    className="rounded-md p-1 text-rose-300 hover:bg-rose-900/50"
-                    aria-label="Descartar banner"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
+                    <div className="flex min-w-0 flex-1 items-start gap-2.5 text-xs text-rose-100">
+                      <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                      <div className="min-w-0 space-y-1">
+                        <p>
+                          <strong>Captcha detectado en {alert.alias}</strong> — cuenta pausada
+                          automáticamente para resolución manual.
+                        </p>
+                        {alert.excerpt && (
+                          <p className="line-clamp-2 font-mono text-[11px] text-rose-200/90">
+                            {alert.excerpt}
+                          </p>
+                        )}
+                        {alert.buttons && alert.buttons.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                            <span className="text-[10px] text-rose-300/80">Botones:</span>
+                            {alert.buttons.map((btn, idx) => (
+                              <span
+                                key={`${alert.accountId}-btn-${idx}`}
+                                className="rounded border border-rose-400/30 bg-rose-900/40 px-1.5 py-0.5 font-mono text-[10px] text-rose-100"
+                              >
+                                {btn.label}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {alert.imageUrl && (
+                          <div className="pt-1">
+                            <a
+                              href={alert.imageUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-block overflow-hidden rounded border border-rose-400/30"
+                              title="Abrir imagen del captcha en nueva pestaña"
+                            >
+                              <img
+                                src={alert.imageUrl}
+                                alt={`Captcha ${alert.alias}`}
+                                className="max-h-24 max-w-xs object-contain"
+                              />
+                            </a>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-2">
+                      <Button
+                        variant="success"
+                        size="sm"
+                        onClick={async () => {
+                          try {
+                            await sotanoApi.resumeAccountFromCaptcha(alert.accountId);
+                            socket.dismissCaptchaAlert(alert.accountId);
+                            toast.success(`Cuenta ${alert.alias} reanudada`);
+                          } catch (err) {
+                            toast.error(
+                              err instanceof Error
+                                ? err.message
+                                : `Error reanudando ${alert.alias}`,
+                            );
+                          }
+                        }}
+                      >
+                        <Play className="h-3 w-3" />
+                        Reanudar cuenta
+                      </Button>
+                      <Button
+                        variant="destructive"
+                        size="sm"
+                        onClick={() => setActiveTab('home')}
+                      >
+                        Ver cuentas
+                      </Button>
+                      <button
+                        type="button"
+                        onClick={() => socket.dismissCaptchaAlert(alert.accountId)}
+                        className="rounded-md p-1 text-rose-300 hover:bg-rose-900/50"
+                        aria-label="Descartar alerta"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
               </div>
             </div>
           )}

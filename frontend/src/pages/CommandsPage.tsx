@@ -8,12 +8,14 @@ import {
   Edit3,
   HeartPulse,
   Link2,
+  Play,
   Plus,
   RotateCcw,
   Save,
   ShoppingBag,
   Sparkles,
   Trash2,
+  Trees,
   Users,
   Wrench,
 } from 'lucide-react';
@@ -74,6 +76,27 @@ const SOTANO_EXTRA_IDS = new Set([
   'sotano-puertas',
   'sotano-supervivencia',
 ]);
+
+const NEKOTINA_COMMAND_BADGES: Record<string, string> = {
+  'neko-buff-check': 'Potenciadores',
+  'neko-use-scroll': 'Haste · 30m',
+  'neko-use-gusanito': 'Bait · 1h',
+  'neko-use-linterna': 'Light · 1h',
+  'neko-use-vida': 'Vida Extra',
+  'neko-chop': 'Tala',
+};
+
+function parseChopSelectValue(commandText: string): string {
+  const m = commandText.trim().match(/^!chop\s+([123])\b/i);
+  if (m?.[1]) return m[1];
+  if (commandText.trim().toLowerCase() === '!chop') return 'menu';
+  return '1';
+}
+
+function chopValueToCommandText(value: string): string {
+  if (value === 'menu') return '!chop';
+  return `!chop ${value}`;
+}
 
 interface CommandsPageProps {
   state: AppState | null;
@@ -162,6 +185,7 @@ export function CommandsPage({
   const [repairDraft, setRepairDraft] = useState<AutoRepairConfig | null>(null);
   const [extraLifeDraft, setExtraLifeDraft] = useState<ExtraLifeConfig | null>(null);
   const [savingFeature, setSavingFeature] = useState(false);
+  const [runningCommandId, setRunningCommandId] = useState<string | null>(null);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -424,6 +448,47 @@ export function CommandsPage({
     }
   };
 
+  const handleChangeChopForest = async (cmd: BotCommand, forestChoice: string) => {
+    const nextCommandText = chopValueToCommandText(forestChoice);
+    try {
+      if (scope === 'account' && activeAccount) {
+        const existing = activeAccount.commandOverrides[cmd.id];
+        await sotanoApi.setAccountOverride(activeAccount.id, cmd.id, {
+          ...existing,
+          commandText: nextCommandText,
+        });
+        toast.success(`Bosque de ${cmd.name} actualizado (${nextCommandText})`);
+      } else {
+        await sotanoApi.updateGlobalCommand(cmd.id, {
+          ...cmd,
+          commandText: nextCommandText,
+        });
+        toast.success(`Bosque de ${cmd.name} actualizado (${nextCommandText})`);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Error cambiando bosque de !chop');
+    }
+  };
+
+  const handleRunNekotinaCommandNow = async (cmd: BotCommand, effectiveText: string) => {
+    const targetAccount = activeAccount;
+    if (!targetAccount) {
+      toast.error('Crea al menos una cuenta en Inicio para ejecutar comandos manualmente');
+      return;
+    }
+    setRunningCommandId(cmd.id);
+    try {
+      const res = await sotanoApi.runAccountCommandNow(targetAccount.id, cmd.id, effectiveText);
+      toast.success(
+        res.result.message || `${cmd.name} ejecutado en ${targetAccount.alias} (${effectiveText})`,
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : `Error ejecutando ${cmd.name}`);
+    } finally {
+      setRunningCommandId(null);
+    }
+  };
+
   const handleSaveFeature = async (kind: 'golem' | 'repair' | 'extralife') => {
     setSavingFeature(true);
     try {
@@ -613,6 +678,11 @@ export function CommandsPage({
                         </div>
 
                         <div className="mt-2.5 flex flex-wrap gap-1.5">
+                          {NEKOTINA_COMMAND_BADGES[cmd.id] && (
+                            <Badge tone="neutral" className="font-mono text-[10px]">
+                              {NEKOTINA_COMMAND_BADGES[cmd.id]}
+                            </Badge>
+                          )}
                           {cmd.chainAfterId && (
                             <Badge tone="neutral" className="font-mono text-[10px]">
                               <Link2 className="h-2.5 w-2.5 text-indigo-400" />
@@ -625,34 +695,74 @@ export function CommandsPage({
                             </Badge>
                           )}
                         </div>
+
+                        {cmd.id === 'neko-chop' && (
+                          <div className="mt-3 space-y-1">
+                            <Label className="flex items-center gap-1.5 text-[11px] text-zinc-400">
+                              <Trees className="h-3 w-3 text-emerald-400" />
+                              Selector de bosque
+                            </Label>
+                            <Select
+                              value={parseChopSelectValue(effectiveText)}
+                              onValueChange={(value) => void handleChangeChopForest(cmd, value)}
+                            >
+                              <SelectTrigger className="h-8 text-xs">
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="1">Bosque 1 (!chop 1)</SelectItem>
+                                <SelectItem value="2">Bosque 2 (!chop 2)</SelectItem>
+                                <SelectItem value="3">Bosque 3 (!chop 3)</SelectItem>
+                                <SelectItem value="menu">Modo menú (!chop)</SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </div>
+                        )}
                       </div>
 
-                      <div className="mt-3.5 flex items-center justify-end gap-1.5 border-t border-white/10 pt-2.5">
+                      <div className="mt-3.5 flex items-center justify-between gap-1.5 border-t border-white/10 pt-2.5">
                         <Button
-                          variant="outline"
+                          variant="secondary"
                           size="sm"
-                          onClick={() =>
-                            scope === 'account' && activeAccount
-                              ? openOverrideEditor(activeAccount, cmd)
-                              : openGlobalEditor(cmd)
+                          disabled={runningCommandId === cmd.id || !activeAccount}
+                          title={
+                            activeAccount
+                              ? `Ejecutar "${effectiveText}" en ${activeAccount.alias}`
+                              : 'Crea una cuenta en Inicio para ejecutar'
                           }
+                          onClick={() => void handleRunNekotinaCommandNow(cmd, effectiveText)}
                         >
-                          <Edit3 className="h-3 w-3" />
-                          Editar
+                          <Play className="h-3 w-3" />
+                          {runningCommandId === cmd.id ? 'Ejecutando...' : 'Ejecutar'}
                         </Button>
-                        {scope === 'global' && (
+
+                        <div className="flex items-center gap-1.5">
                           <Button
-                            variant="ghost"
-                            size="icon"
-                            className="h-7 w-7 text-zinc-500 hover:bg-rose-500/10 hover:text-rose-400"
-                            onClick={async () => {
-                              await sotanoApi.deleteGlobalCommand(cmd.id);
-                              toast.warning(`Comando "${cmd.name}" eliminado`);
-                            }}
+                            variant="outline"
+                            size="sm"
+                            onClick={() =>
+                              scope === 'account' && activeAccount
+                                ? openOverrideEditor(activeAccount, cmd)
+                                : openGlobalEditor(cmd)
+                            }
                           >
-                            <Trash2 className="h-3.5 w-3.5" />
+                            <Edit3 className="h-3 w-3" />
+                            Editar
                           </Button>
-                        )}
+                          {scope === 'global' && (
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              className="h-7 w-7 text-zinc-500 hover:bg-rose-500/10 hover:text-rose-400"
+                              onClick={async () => {
+                                await sotanoApi.deleteGlobalCommand(cmd.id);
+                                toast.warning(`Comando "${cmd.name}" eliminado`);
+                              }}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          )}
+                        </div>
                       </div>
                     </Card>
                   );

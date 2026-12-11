@@ -21,12 +21,23 @@ export function isKnownInteractionFlow(customId: string | undefined): boolean {
   return KNOWN_INTERACTION_FLOW_MARKERS.some((marker) => lower.includes(marker));
 }
 
+export interface CaptchaButtonSnapshot {
+  label: string;
+  customId?: string;
+  style?: number;
+  disabled?: boolean;
+  emoji?: string;
+}
+
 export interface CaptchaAlert {
   accountId: string;
   alias: string;
   channelId: string;
   messageId: string;
   excerpt: string;
+  fullText?: string;
+  imageUrl?: string | null;
+  buttons?: CaptchaButtonSnapshot[];
   timestamp: number;
 }
 
@@ -52,13 +63,47 @@ const FALSE_POSITIVE_CAPTCHA_PATTERNS = [
 const REAL_CAPTCHA_PATTERNS = [
   /resuelve el captcha/i,
   /completa el captcha/i,
-  /verificaci[oó]n (?:humana|antibot|anti-bot|de seguridad)/i,
+  /verificaci[oó]n (?:humana|antibot|anti-bot|de seguridad|de captcha)/i,
   /demuestra que eres humano/i,
   /escribe el c[oó]digo (?:de la imagen|del captcha|que aparece)/i,
-  /captcha requerido/i,
+  /captcha (?:requerido|detectado|pendiente|activado)/i,
   /has sido pausado.*captcha/i,
   /anti-?bot.*(?:escribe|ingresa|selecciona|resuelve)/i,
+  /presiona el bot[oó]n.*(?:correcto|captcha|verific)/i,
+  /para continuar.*captcha/i,
 ];
+
+/**
+ * Extracts the best image URL (embed image/thumbnail or image attachment) from a captcha message.
+ */
+export function extractCaptchaImageUrl(message: BotMessage): string | null {
+  for (const embed of message.embeds ?? []) {
+    const imgUrl =
+      embed.image?.url ||
+      embed.image?.proxy_url ||
+      embed.thumbnail?.url ||
+      embed.thumbnail?.proxy_url;
+    if (imgUrl && imgUrl.trim().length > 0) {
+      return imgUrl.trim();
+    }
+  }
+
+  for (const attachment of message.attachments ?? []) {
+    const isImage =
+      attachment.content_type?.toLowerCase().startsWith('image/') ||
+      /\.(?:png|jpe?g|webp|gif)(?:\?|$)/i.test(attachment.filename ?? attachment.url ?? '');
+    if (isImage) {
+      const attUrl = attachment.url || attachment.proxy_url;
+      if (attUrl && attUrl.trim().length > 0) {
+        return attUrl.trim();
+      }
+    }
+  }
+
+  const fallbackAttachment = message.attachments?.[0];
+  const fallbackUrl = fallbackAttachment?.url || fallbackAttachment?.proxy_url;
+  return fallbackUrl && fallbackUrl.trim().length > 0 ? fallbackUrl.trim() : null;
+}
 
 /**
  * Detects real Nekotina captcha prompts while filtering common false positives
@@ -109,6 +154,15 @@ export function detectRealCaptcha(message: BotMessage): CaptchaDetectionResult {
       isCaptcha: true,
       isFalsePositive: false,
       reason: 'Matched captcha text with interactive captcha component',
+    };
+  }
+
+  // Tertiary check: captcha wording paired with an image/attachment challenge
+  if (mentionsCaptchaWord && extractCaptchaImageUrl(message) !== null) {
+    return {
+      isCaptcha: true,
+      isFalsePositive: false,
+      reason: 'Matched captcha text with challenge image/attachment',
     };
   }
 
@@ -241,17 +295,36 @@ export class NetworkMissionManager extends EventEmitter implements MissionManage
         return state;
       });
 
+      const fullText = context.interactionHelper.messageText(message);
+      const imageUrl = extractCaptchaImageUrl(message);
+      const rawButtons = context.interactionHelper.extractButtons(message);
+      const buttons: CaptchaButtonSnapshot[] = rawButtons.map((btn) => ({
+        label: btn.label?.trim() || btn.emoji?.name?.trim() || btn.custom_id || 'Botón',
+        customId: btn.custom_id,
+        style: btn.style,
+        disabled: btn.disabled,
+        emoji: btn.emoji?.name ?? undefined,
+      }));
+
       const alert: CaptchaAlert = {
         accountId: context.account.id,
         alias: context.account.alias,
         channelId: message.channelId,
         messageId: message.id,
-        excerpt: context.interactionHelper.messageText(message).slice(0, 240),
+        excerpt: fullText.slice(0, 240),
+        fullText: fullText.slice(0, 1200),
+        imageUrl,
+        buttons,
         timestamp: Date.now(),
       };
 
       context.logger.error(
-        `CAPTCHA DETECTADO en cuenta "${context.account.alias}" — cuenta pausada automáticamente.`,
+        `CAPTCHA DETECTADO en cuenta "${context.account.alias}" — cuenta pausada automáticamente para resolución manual.`,
+        {
+          imageUrl,
+          buttonsCount: buttons.length,
+          buttonLabels: buttons.map((b) => b.label),
+        },
       );
       this.emit('captcha', alert);
       return { captchaDetected: true, unhandledCustomIds: [] };

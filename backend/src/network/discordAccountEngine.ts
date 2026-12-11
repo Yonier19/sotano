@@ -6,7 +6,12 @@ import {
   type LiveMessageEvent,
   type WaitForResponseOptions,
 } from '../core/commandContext.js';
-import type { BotMessage, DiscordActionRow, DiscordEmbed } from '../core/interactionHelper.js';
+import type {
+  BotMessage,
+  DiscordActionRow,
+  DiscordAttachment,
+  DiscordEmbed,
+} from '../core/interactionHelper.js';
 import type { CommandExecutionResult } from '../core/commandModule.js';
 import type { CommandRegistry } from '../core/commandRegistry.js';
 import type { CasinoSessionStatsStore } from '../data/casinoStatsStore.js';
@@ -85,6 +90,7 @@ function normalizeDiscordMessage(raw: Record<string, unknown>): BotMessage {
     content: typeof raw.content === 'string' ? raw.content : '',
     embeds: Array.isArray(raw.embeds) ? (raw.embeds as DiscordEmbed[]) : [],
     components: Array.isArray(raw.components) ? (raw.components as DiscordActionRow[]) : [],
+    attachments: Array.isArray(raw.attachments) ? (raw.attachments as DiscordAttachment[]) : [],
     timestamp: Date.now(),
   };
 }
@@ -598,7 +604,12 @@ export class DiscordAccountEngine {
     const inspection = await this.deps.missionManager.inspectMessage(message, ctx);
     if (inspection.captchaDetected) {
       this.clearAllTimers();
+      this.flushWaiters();
       this.deps.scheduleStateStore.clearAccount(this.accountId);
+      return;
+    }
+
+    if (profile.pausedByCaptcha) {
       return;
     }
 
@@ -870,19 +881,28 @@ export class DiscordAccountEngine {
         }),
       ]);
 
-      // Re-schedule standalone commands strictly using effectiveIntervalSec (unless real bot cooldown)
+      // Re-schedule standalone commands strictly using effectiveIntervalSec (unless real bot cooldown, dynamic buff delay, or paused retry)
       if (!command.chainAfterId && this.running) {
-        const freshProfile = this.getAccountProfile() ?? profile;
-        const freshCommand =
-          this.getEffectiveCommands(freshProfile).find((c) => c.id === command.id) ?? command;
-        const freshIntervalSec = this.resolveEffectiveIntervalSec(freshProfile, freshCommand);
-        const nextDelaySec =
-          result.status === 'cooldown' && result.cooldownRemainingSec !== undefined
-            ? result.cooldownRemainingSec
-            : freshIntervalSec;
+        if (result.metadata?.pauseSchedule === true) {
+          this.deps.scheduleStateStore.clearNextRun(this.accountId, command.id);
+          this.getLogger('scheduler').warn(
+            `Reintento automático pausado para ${resolved.commandText} (${result.message ?? 'acción requerida'}).`,
+          );
+        } else {
+          const freshProfile = this.getAccountProfile() ?? profile;
+          const freshCommand =
+            this.getEffectiveCommands(freshProfile).find((c) => c.id === command.id) ?? command;
+          const freshIntervalSec = this.resolveEffectiveIntervalSec(freshProfile, freshCommand);
+          const nextDelaySec =
+            result.status === 'cooldown' && result.cooldownRemainingSec !== undefined
+              ? result.cooldownRemainingSec
+              : result.nextDelaySec !== undefined && result.nextDelaySec > 0
+                ? result.nextDelaySec
+                : freshIntervalSec;
 
-        this.scheduledIntervalSecByCommand.set(command.id, freshIntervalSec);
-        this.scheduleCommandExecution(command.id, nextDelaySec, resolved.commandText);
+          this.scheduledIntervalSecByCommand.set(command.id, freshIntervalSec);
+          this.scheduleCommandExecution(command.id, nextDelaySec, resolved.commandText);
+        }
       }
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
