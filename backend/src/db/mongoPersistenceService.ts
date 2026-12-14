@@ -1,5 +1,6 @@
 import mongoose, { type Types } from 'mongoose';
 import {
+  INITIAL_MINIGAME_SEED,
   MINIGAME_TYPES,
   normalizeMinigameKey,
   type MinigameDictionaryStore,
@@ -96,6 +97,15 @@ export interface MongoPersistenceModels {
         source?: 'gemini' | 'manual';
       }>,
     ): Promise<unknown>;
+    seedIfMissing?(
+      entries: Array<{
+        category: MinigameType;
+        normalizedQuestion: string;
+        question: string;
+        answer: string;
+        source?: 'gemini' | 'manual';
+      }>,
+    ): Promise<unknown>;
     deleteOne(filter: Record<string, unknown>): Promise<unknown>;
   };
 }
@@ -155,6 +165,27 @@ function createDefaultModels(): MongoPersistenceModels {
               filter: { category: e.category, normalizedQuestion: e.normalizedQuestion },
               update: {
                 $set: {
+                  category: e.category,
+                  normalizedQuestion: e.normalizedQuestion,
+                  question: e.question,
+                  answer: e.answer,
+                  source: e.source ?? 'manual',
+                },
+              },
+              upsert: true,
+            },
+          })),
+          { ordered: false },
+        );
+      },
+      seedIfMissing: async (entries) => {
+        if (entries.length === 0) return;
+        await MinigameEntryModel.bulkWrite(
+          entries.map((e) => ({
+            updateOne: {
+              filter: { category: e.category, normalizedQuestion: e.normalizedQuestion },
+              update: {
+                $setOnInsert: {
                   category: e.category,
                   normalizedQuestion: e.normalizedQuestion,
                   question: e.question,
@@ -526,25 +557,41 @@ export class MongoPersistenceService {
       presetStore.hydrateFromRecords(hydratedPresets);
     }
 
-    // 4. Hydrate MinigameEntries from MongoDB (or seed from local dictionary on first boot)
-    const minigameDocs = await this.models.MinigameEntry.find({});
-    let minigamesLoaded = minigameDocs.length;
+    // 4. Seed the 12 official SótanoBot entries without duplicating existing MongoDB docs,
+    // then hydrate MinigameEntries from MongoDB (or seed full local dictionary on very first boot)
+    let minigameDocs = await this.models.MinigameEntry.find({});
 
-    if (minigameDocs.length > 0) {
-      minigameDictionaryStore.hydrateFromEntries(
-        minigameDocs.map((m) => ({
-          category: m.category,
-          question: m.question,
-          answer: m.answer,
-        })),
-      );
+    const officialSeedBatch = INITIAL_MINIGAME_SEED.map((item) => ({
+      category: item.category,
+      normalizedQuestion: normalizeMinigameKey(item.category, item.question) || item.question.toLowerCase(),
+      question: item.question,
+      answer: item.answer,
+      source: 'manual' as const,
+    }));
+
+    if (this.models.MinigameEntry.seedIfMissing) {
+      await this.models.MinigameEntry.seedIfMissing(officialSeedBatch);
     } else {
+      const existingKeys = new Set(
+        minigameDocs.map((m) => `${m.category}::${m.normalizedQuestion}`),
+      );
+      for (const seed of officialSeedBatch) {
+        const composite = `${seed.category}::${seed.normalizedQuestion}`;
+        if (!existingKeys.has(composite)) {
+          await this.persistMinigameEntry(seed.category, seed.question, seed.answer, undefined, 'manual');
+          existingKeys.add(composite);
+        }
+      }
+    }
+
+    if (minigameDocs.length === 0) {
       const localDict = minigameDictionaryStore.getAll();
       const seedEntries: Array<{
         category: MinigameType;
         normalizedQuestion: string;
         question: string;
         answer: string;
+        source?: 'gemini' | 'manual';
       }> = [];
       for (const category of MINIGAME_TYPES) {
         for (const [question, answer] of Object.entries(localDict[category] ?? {})) {
@@ -557,19 +604,30 @@ export class MongoPersistenceService {
             normalizedQuestion,
             question: cleanQ,
             answer: cleanA,
+            source: 'manual',
           });
         }
       }
       if (seedEntries.length > 0) {
-        if (this.models.MinigameEntry.bulkUpsert) {
+        if (this.models.MinigameEntry.seedIfMissing) {
+          await this.models.MinigameEntry.seedIfMissing(seedEntries);
+        } else if (this.models.MinigameEntry.bulkUpsert) {
           await this.models.MinigameEntry.bulkUpsert(seedEntries);
-        } else {
-          for (const entry of seedEntries) {
-            await this.persistMinigameEntry(entry.category, entry.question, entry.answer);
-          }
         }
-        minigamesLoaded = seedEntries.length;
       }
+    }
+
+    minigameDocs = await this.models.MinigameEntry.find({});
+    const minigamesLoaded = minigameDocs.length;
+
+    if (minigameDocs.length > 0) {
+      minigameDictionaryStore.hydrateFromEntries(
+        minigameDocs.map((m) => ({
+          category: m.category,
+          question: m.question,
+          answer: m.answer,
+        })),
+      );
     }
 
     return {

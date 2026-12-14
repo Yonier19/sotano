@@ -6,7 +6,7 @@ export const GEMINI_FALLBACK_MODELS: readonly string[] = [
   'gemini-2.5-flash',
   'gemini-2.5-flash-lite',
 ];
-export const DEFAULT_GEMINI_TIMEOUT_MS = 12_000;
+export const DEFAULT_GEMINI_TIMEOUT_MS = 10_000;
 
 export interface GeminiMinigameSolveParams {
   category: MinigameType;
@@ -171,7 +171,7 @@ export async function solveMinigameWithGeminiDetailed(
             contents: prompt,
             config: {
               temperature: 0.1,
-              maxOutputTokens: 64,
+              maxOutputTokens: 128,
             },
           });
           if (!params.client) {

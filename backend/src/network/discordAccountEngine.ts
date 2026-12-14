@@ -1,10 +1,16 @@
 import WebSocket from 'ws';
+import {
+  extractMinigameRawText,
+  extractOfficialAnswerFromResult,
+  parseSotanoMinigameMessage,
+} from '../commands/minigames/minigame-answers.js';
 import { MinigameAutoResponder } from '../commands/minigames/minigameCommand.js';
 import {
   createCommandContext,
   createCommandLogger,
   resolveAccountCommand,
   type LiveMessageEvent,
+  type SendMessageOptions,
   type WaitForResponseOptions,
 } from '../core/commandContext.js';
 import type {
@@ -88,12 +94,14 @@ export interface AccountEngineStatus {
 }
 
 function normalizeDiscordMessage(raw: Record<string, unknown>): BotMessage {
-  const author = raw.author as { id?: string } | undefined;
+  const author = raw.author as { id?: string; bot?: boolean; username?: string } | undefined;
   return {
     id: String(raw.id ?? ''),
     channelId: String(raw.channel_id ?? ''),
     guildId: raw.guild_id ? String(raw.guild_id) : undefined,
     authorId: author?.id ? String(author.id) : undefined,
+    authorBot: typeof author?.bot === 'boolean' ? author.bot : undefined,
+    authorUsername: typeof author?.username === 'string' ? author.username : undefined,
     applicationId: raw.application_id ? String(raw.application_id) : undefined,
     flags: typeof raw.flags === 'number' ? raw.flags : undefined,
     content: typeof raw.content === 'string' ? raw.content : '',
@@ -683,11 +691,17 @@ export class DiscordAccountEngine {
         ...this.deps.repository.getAllowedBotIds(),
       ]);
       const hasExplicitSotanoId = this.deps.repository.currentState.settings.sotanoBotId.trim().length > 0;
+      const isSotanoMinigameText =
+        parseSotanoMinigameMessage(message) !== null ||
+        extractOfficialAnswerFromResult(extractMinigameRawText(message)) !== null;
       const isAllowedAuthor =
         !message.authorId ||
         allowedBots.has(message.authorId) ||
+        isSotanoMinigameText ||
         (!hasExplicitSotanoId &&
-          (Boolean(message.embeds?.length) || Boolean(message.components?.length)));
+          (message.authorBot === true ||
+            Boolean(message.embeds?.length) ||
+            Boolean(message.components?.length)));
 
       this.resolveMatchingWaiters(message);
       if (isAllowedAuthor) {
@@ -714,6 +728,8 @@ export class DiscordAccountEngine {
       const isAllowedBot =
         !message.authorId ||
         allowedBots.has(message.authorId) ||
+        message.authorBot === true ||
+        parseSotanoMinigameMessage(message) !== null ||
         Boolean(message.embeds?.length) ||
         Boolean(message.components?.length);
       const predicateMatch = waiter.predicate ? waiter.predicate(message) : true;
@@ -804,7 +820,11 @@ export class DiscordAccountEngine {
 
   // --- REST v9 Messaging with /typing + natural delay & dry-run support ---
 
-  async sendMessage(content: string, channelId: string): Promise<BotMessage | null> {
+  async sendMessage(
+    content: string,
+    channelId: string,
+    options?: SendMessageOptions,
+  ): Promise<BotMessage | null> {
     const logger = this.getLogger('rest');
 
     if (this.isDryRun()) {
@@ -822,18 +842,21 @@ export class DiscordAccountEngine {
       throw new Error(`No token stored for account "${this.accountId}"`);
     }
 
-    // Send /typing indicator + natural human-like delay
-    await this.fetchFn(`${DISCORD_API_V9_BASE}/channels/${channelId}/typing`, {
-      method: 'POST',
-      headers: {
-        Authorization: token,
-      },
-    }).catch(() => undefined);
+    // For instant minigame replies (`immediate: true`), bypass /typing and artificial sleep
+    // so the answer hits Discord REST immediately inside the 20-second round window.
+    if (!options?.immediate) {
+      await this.fetchFn(`${DISCORD_API_V9_BASE}/channels/${channelId}/typing`, {
+        method: 'POST',
+        headers: {
+          Authorization: token,
+        },
+      }).catch(() => undefined);
 
-    const [minDelay, maxDelay] = this.typingDelayMsRange;
-    const naturalDelay = minDelay + Math.floor(Math.random() * Math.max(1, maxDelay - minDelay));
-    if (naturalDelay > 0) {
-      await sleep(naturalDelay);
+      const [minDelay, maxDelay] = this.typingDelayMsRange;
+      const naturalDelay = minDelay + Math.floor(Math.random() * Math.max(1, maxDelay - minDelay));
+      if (naturalDelay > 0) {
+        await sleep(naturalDelay);
+      }
     }
 
     const response = await this.fetchFn(`${DISCORD_API_V9_BASE}/channels/${channelId}/messages`, {
@@ -1109,7 +1132,12 @@ export class DiscordAccountEngine {
       interactionHelper: scopedInteractionHelper,
       autoRepairManager: this.deps.autoRepairManager,
       missionManager: this.deps.missionManager,
-      sendMessage: (content, channelId) => this.sendMessage(content, channelId),
+      sendMessage: (content, channelId, sendOptions) =>
+        this.sendMessage(content, channelId, sendOptions),
+      sendImmediateMessage: (content, channelId) =>
+        this.isDryRun()
+          ? this.sendMessage(content, channelId)
+          : this.sendMessage(content, channelId, { immediate: true }),
       waitForNekotinaResponse: (opts) => this.waitForNekotinaResponse(opts),
       subscribeToMessageEvents: subscribeMessageEvents,
       onScheduleChain: (_accountId, targetCommandId, delaySec) => {

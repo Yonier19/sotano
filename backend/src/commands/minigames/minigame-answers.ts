@@ -18,6 +18,83 @@ export interface MinigameLookupMatch {
 
 export const MINIGAME_TYPES: readonly MinigameType[] = ['trivia', 'emoji', 'pelicula', 'anime'];
 
+export interface MinigameSeedEntry {
+  category: MinigameType;
+  question: string;
+  answer: string;
+}
+
+/**
+ * Semilla inicial oficial de 12 respuestas reales de SótanoBot,
+ * precargada en MongoDB (`MinigameEntry`) al iniciar sin duplicar registros existentes.
+ */
+export const INITIAL_MINIGAME_SEED: readonly MinigameSeedEntry[] = [
+  {
+    category: 'pelicula',
+    question: 'Un ex-marine parapléjico controla un cuerpo biológico azul en el planeta Pandora.',
+    answer: 'Avatar',
+  },
+  {
+    category: 'pelicula',
+    question:
+      'Un niño es olvidado accidentalmente por su familia en Navidad y defiende su casa de dos ladrones.',
+    answer: 'Mi Pobre Angelito',
+  },
+  {
+    category: 'pelicula',
+    question:
+      'Un arqueólogo aventurero busca reliquias históricas usando un sombrero Fedora y un látigo.',
+    answer: 'Indiana Jones',
+  },
+  {
+    category: 'anime',
+    question:
+      'Dos hermanos alquimistas buscan la Piedra Filosofal tras perder partes de sus cuerpos.',
+    answer: 'Fullmetal Alchemist',
+  },
+  {
+    category: 'anime',
+    question: 'Un niño sale de su isla para hacer el examen de Cazador y encontrar a su padre.',
+    answer: 'Hunter X Hunter',
+  },
+  {
+    category: 'anime',
+    question:
+      'Cazarrecompensas espaciales viajan en la nave Bebop atrapando criminales por todo el sistema solar.',
+    answer: 'Cowboy Bebop',
+  },
+  {
+    category: 'trivia',
+    question: '¿Quién pintó La última cena?',
+    answer: 'Leonardo Da Vinci',
+  },
+  {
+    category: 'trivia',
+    question: '¿Cuál es la moneda oficial del Reino Unido?',
+    answer: 'Libra esterlina',
+  },
+  {
+    category: 'trivia',
+    question: '¿Cuál es el mamífero más grande del planeta?',
+    answer: 'Ballena',
+  },
+  {
+    category: 'emoji',
+    question: '🦇 🚗 🃏 🌃',
+    answer: 'Batman',
+  },
+  {
+    category: 'emoji',
+    question: '🦖 🏝️ 🧬 🚙',
+    answer: 'Jurassic Park',
+  },
+  {
+    category: 'emoji',
+    question: '🏐 🐦‍⬛ 🧡 🤾‍♂️',
+    answer: 'Haikyuu',
+  },
+];
+
 const EMPTY_DICTIONARY: MinigameDictionary = {
   trivia: {},
   emoji: {},
@@ -250,7 +327,7 @@ export function extractMinigameRawText(message: BotMessage | null | undefined): 
     for (const field of embed.fields ?? []) {
       const name = field.name?.trim() ?? '';
       const value = field.value?.trim() ?? '';
-      if (name && value) parts.push(`${name}: ${value}`);
+      if (name && value) parts.push(`${name.replace(/:+$/, '')}: ${value}`);
       else if (name) parts.push(name);
       else if (value) parts.push(value);
     }
@@ -260,13 +337,133 @@ export function extractMinigameRawText(message: BotMessage | null | undefined): 
 }
 
 /**
+ * Extracts the official answer from a SótanoBot result message matching `Era <respuesta>.`
+ * or `Era <respuesta> (+...)`, e.g.:
+ * - `❌ Incorrecto. Era Leonardo Da Vinci.` -> `Leonardo Da Vinci`
+ * - `❌ Fallaste. Era Hunter X Hunter.` -> `Hunter X Hunter`
+ * - `⏰ Tiempo agotado. Era Cowboy Bebop.` -> `Cowboy Bebop`
+ * - `🎉 ¡Excelente ...! Era Jurassic Park (+5,211 Sotcoins).` -> `Jurassic Park`
+ */
+export function extractOfficialAnswerFromResult(rawText: string): string | null {
+  if (!rawText || !rawText.trim()) return null;
+  const clean = stripMinigameMarkdown(rawText);
+  const match = clean.match(/\b(?:la\s+respuesta\s+)?era\s+([^\r\n]+)/i);
+  if (!match?.[1]) return null;
+
+  let extracted = match[1].trim();
+  // Strip trailing coin reward suffix e.g. "(+5,211 Sotcoins)." or "(+100 monedas)"
+  extracted = extracted.replace(/\s*\(\+[^)]*\)\s*[.!¡]*\s*$/i, '');
+  // Strip trailing period / exclamation marks
+  extracted = extracted.replace(/[.!¡]+\s*$/g, '');
+  // Strip surrounding quotes if any
+  extracted = extracted.replace(/^["'«»]+|["'«»]+$/g, '').replace(/\s+/g, ' ').trim();
+
+  if (!extracted || extracted.length > 120) return null;
+  return extracted;
+}
+
+/**
+ * Parses exact SótanoBot minigame prompt formats from `content` and/or `embeds`:
+ * - Película: `🎬 Adivina la Película` -> text after `🔎 Pista:`
+ * - Anime: `📺 Adivina el Anime` -> text after `🔎 Pista:`
+ * - Trivia: `🌍 Trivia de Cultura General` -> text after `Pregunta:`
+ * - Emoji: `🕵️ Adivina por Emojis` -> emoji line before `⏳ Escribe tu respuesta`
+ */
+export function parseSotanoMinigameMessage(
+  message: BotMessage | null | undefined,
+): { category: MinigameType; question: string } | null {
+  if (!message) return null;
+  const raw = extractMinigameRawText(message);
+  if (!raw) return null;
+
+  const clean = stripMinigameMarkdown(raw);
+  const norm = normalizeMinigameText(clean);
+
+  const isPelicula = /adivina\s+la\s+pelicula/i.test(norm);
+  const isAnime = /adivina\s+el\s+anime/i.test(norm);
+  const isTrivia = /trivia\s+de\s+cultura\s+general/i.test(norm);
+  const isEmoji = /adivina\s+por\s+emojis?/i.test(norm);
+
+  const trimTrailingPromptFooter = (text: string): string => {
+    const lines = text.split(/\r?\n/).map((l) => l.trim());
+    const kept: string[] = [];
+    for (const line of lines) {
+      if (!line) continue;
+      if (
+        /^(?:⏳|escribe\s+tu\s+respuesta|tienes\s+\d+|responde\s+en|recompensa|premio)/i.test(
+          normalizeMinigameText(line),
+        ) ||
+        line.startsWith('⏳')
+      ) {
+        break;
+      }
+      kept.push(line);
+    }
+    return kept.join(' ').replace(/\s+/g, ' ').trim();
+  };
+
+  if (isPelicula || isAnime) {
+    const category: MinigameType = isPelicula ? 'pelicula' : 'anime';
+    const pistaMatch = clean.match(/(?:🔎\s*)?pista\s*:+\s*([\s\S]+)/i);
+    if (pistaMatch?.[1]) {
+      const extracted = trimTrailingPromptFooter(pistaMatch[1]);
+      if (extracted) return { category, question: extracted };
+    }
+  }
+
+  if (isTrivia) {
+    const qMatch = clean.match(/pregunta\s*:+\s*([\s\S]+)/i);
+    if (qMatch?.[1]) {
+      const extracted = trimTrailingPromptFooter(qMatch[1]);
+      if (extracted) return { category: 'trivia', question: extracted };
+    }
+  }
+
+  if (isEmoji) {
+    const lines = clean
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    const footerIdx = lines.findIndex(
+      (l) => l.includes('⏳') || /escribe\s+tu\s+respuesta/i.test(normalizeMinigameText(l)),
+    );
+    const headerIdx = lines.findIndex((l) =>
+      /adivina\s+por\s+emojis?/i.test(normalizeMinigameText(l)),
+    );
+
+    const start = headerIdx >= 0 ? headerIdx + 1 : 0;
+    const end = footerIdx > start ? footerIdx : lines.length;
+    const bodyLines = lines.slice(start, end).filter((l) => {
+      const ln = normalizeMinigameText(l);
+      return !/^(?:tienes\s+\d+|recompensa|premio|pista:?$)/i.test(ln);
+    });
+
+    if (bodyLines.length > 0) {
+      // Pick the line right before `⏳ Escribe tu respuesta` (or join if single emoji block)
+      const emojiLine =
+        footerIdx > start ? bodyLines[bodyLines.length - 1]! : bodyLines.join(' ').trim();
+      const cleanedEmoji = emojiLine.replace(/^(?:🔎\s*)?(?:pista|emojis?)\s*:\s*/i, '').trim();
+      if (cleanedEmoji) {
+        return { category: 'emoji', question: cleanedEmoji };
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
  * Detects whether a message is a round result / closure / cooldown message
  * (so we never try to answer or log finished rounds as missing questions).
  */
 export function isMinigameResultMessage(text: string): boolean {
+  if (extractOfficialAnswerFromResult(text) !== null) {
+    return true;
+  }
   const normalized = normalizeMinigameText(text);
   if (!normalized) return false;
-  return /\b(correcto|acertaste|acerto|ganador|ganadora|ganaste|gano|punto para|tiempo agotado|se acabo el tiempo|tiempo terminado|nadie acerto|la respuesta era|respuesta correcta|ya hay un minijuego|espera .* para)\b/i.test(
+  return /\b(correcto|incorrecto|fallaste|excelente|acertaste|acerto|ganador|ganadora|ganaste|gano|punto para|tiempo agotado|se acabo el tiempo|tiempo terminado|nadie acerto|la respuesta era|respuesta correcta|ya hay un minijuego|espera .* para)\b/i.test(
     normalized,
   );
 }
@@ -276,6 +473,11 @@ export function isMinigameResultMessage(text: string): boolean {
  */
 export function detectMinigameType(message: BotMessage | null | undefined): MinigameType | null {
   if (!message) return null;
+
+  const parsedExact = parseSotanoMinigameMessage(message);
+  if (parsedExact) {
+    return parsedExact.category;
+  }
 
   const titles = (message.embeds ?? [])
     .map((e) => e.title ?? '')
@@ -309,10 +511,16 @@ export function detectMinigameType(message: BotMessage | null | undefined): Mini
 }
 
 /**
- * Extracts the cleanest question/clue string from a minigame message for logging in Terminal 3.
+ * Extracts the cleanest question/clue string from a minigame message for lookup,
+ * Gemini fallback, passive auto-learning, and Terminal 3 diagnostics.
  */
 export function extractMinigameQuestionText(message: BotMessage | null | undefined): string {
   if (!message) return '';
+
+  const parsedExact = parseSotanoMinigameMessage(message);
+  if (parsedExact?.question) {
+    return parsedExact.question;
+  }
 
   for (const embed of message.embeds ?? []) {
     if (embed.description && embed.description.trim().length > 0) {
@@ -387,6 +595,8 @@ function buildCandidateSegments(messageOrText: string | BotMessage): string[] {
   }
 
   const segments: string[] = [];
+  const parsedExact = parseSotanoMinigameMessage(messageOrText);
+  if (parsedExact?.question) segments.push(parsedExact.question);
   const full = extractMinigameRawText(messageOrText);
   if (full) segments.push(full);
   if (messageOrText.content?.trim()) segments.push(messageOrText.content.trim());

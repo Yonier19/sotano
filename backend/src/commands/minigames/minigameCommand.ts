@@ -19,10 +19,12 @@ import {
   detectMinigameType,
   extractMinigameQuestionText,
   extractMinigameRawText,
+  extractOfficialAnswerFromResult,
   findMatchingAnswerButton,
   findMinigameAnswer,
   isMinigameResultMessage,
   normalizeMinigameKey,
+  parseSotanoMinigameMessage,
   type MinigameDictionary,
   type MinigameDictionaryStore,
   type MinigameType,
@@ -54,6 +56,8 @@ export interface MinigameHandleResult {
   answer?: string;
   matchedKey?: string;
   unknownQuestion?: string;
+  learnedAnswer?: string;
+  learnedQuestion?: string;
   skippedReason?:
     | 'not-sotano-bot'
     | 'not-minigame'
@@ -61,6 +65,14 @@ export interface MinigameHandleResult {
     | 'disabled'
     | 'duplicate-message'
     | 'empty-question';
+}
+
+export interface ActiveChannelQuestion {
+  category: MinigameType;
+  question: string;
+  channelId: string;
+  botAuthorId?: string;
+  detectedAt: number;
 }
 
 export interface UnknownMinigameQuestionEvent {
@@ -83,7 +95,11 @@ export interface MinigameHandleOptions {
   bypassEnabledCheck?: boolean;
 }
 
-function isFromSotanoBotOrAllowed(message: BotMessage, context: CommandContext): boolean {
+function isFromSotanoBotOrAllowed(
+  message: BotMessage,
+  context: CommandContext,
+  knownChannelBotAuthorId?: string,
+): boolean {
   if (!message.authorId) {
     return true;
   }
@@ -92,19 +108,41 @@ function isFromSotanoBotOrAllowed(message: BotMessage, context: CommandContext):
   }
 
   const sotanoBotId = context.currentState.settings.sotanoBotId.trim();
+  const isExactSotanoFormat =
+    parseSotanoMinigameMessage(message) !== null ||
+    extractOfficialAnswerFromResult(extractMinigameRawText(message)) !== null;
+
   if (sotanoBotId.length > 0) {
-    return message.authorId === sotanoBotId;
+    if (message.authorId === sotanoBotId) return true;
+    // Never drop an exact SótanoBot minigame prompt/result from a bot even if sotanoBotId changed
+    if (isExactSotanoFormat && message.authorBot === true) return true;
+    return false;
   }
 
-  // When sotanoBotId is not explicitly set, require embeds or an allowed non-Nekotina bot ID
+  // When sotanoBotId is not explicitly set, accept:
+  // 1) configured allowedBotIds (non-Nekotina),
+  // 2) the same bot authorId that posted the active question in this channel,
+  // 3) Discord bots (`authorBot === true`), embeds, or exact SótanoBot prompt/result patterns.
   const allowedNonNeko = context.currentState.settings.allowedBotIds
     .map((id) => id.trim())
     .filter((id) => id.length > 0 && id !== NEKOTINA_BOT_ID);
   if (allowedNonNeko.includes(message.authorId)) {
     return true;
   }
+  if (knownChannelBotAuthorId && message.authorId === knownChannelBotAuthorId) {
+    return true;
+  }
+  if (message.authorBot === true) {
+    return true;
+  }
+  if (Boolean(message.embeds && message.embeds.length > 0)) {
+    return true;
+  }
+  if (isExactSotanoFormat) {
+    return true;
+  }
 
-  return Boolean(message.embeds && message.embeds.length > 0);
+  return false;
 }
 
 function isMinigameEnabledForAccount(type: MinigameType, context: CommandContext): boolean {
@@ -135,6 +173,7 @@ export class MinigameAutoResponder extends EventEmitter {
   private readonly reportedUnknownKeys = new Set<string>();
   private readonly inFlightGeminiKeys = new Set<string>();
   private readonly pendingQuestions = new Map<string, UnknownMinigameQuestionEvent>();
+  private readonly lastQuestionByChannel = new Map<string, ActiveChannelQuestion>();
 
   constructor(
     options: {
@@ -157,6 +196,11 @@ export class MinigameAutoResponder extends EventEmitter {
     return Array.from(this.pendingQuestions.values()).sort((a, b) =>
       b.detectedAt.localeCompare(a.detectedAt),
     );
+  }
+
+  getLastQuestionForChannel(channelId: string): ActiveChannelQuestion | null {
+    const found = this.lastQuestionByChannel.get(channelId);
+    return found ? { ...found } : null;
   }
 
   resolvePendingQuestion(params: {
@@ -216,7 +260,11 @@ export class MinigameAutoResponder extends EventEmitter {
     context: CommandContext,
     options: MinigameHandleOptions = {},
   ): Promise<MinigameHandleResult> {
-    if (!isFromSotanoBotOrAllowed(message, context)) {
+    const activeChannelBotId = message.channelId
+      ? this.lastQuestionByChannel.get(message.channelId)?.botAuthorId
+      : undefined;
+
+    if (!isFromSotanoBotOrAllowed(message, context, activeChannelBotId)) {
       return {
         detected: false,
         type: null,
@@ -236,6 +284,74 @@ export class MinigameAutoResponder extends EventEmitter {
     }
 
     if (isMinigameResultMessage(rawText)) {
+      const officialAnswer = extractOfficialAnswerFromResult(rawText);
+      const lastQuestion = message.channelId
+        ? this.lastQuestionByChannel.get(message.channelId)
+        : undefined;
+
+      if (officialAnswer && lastQuestion) {
+        const passiveDedupKey = `passive:${message.channelId}:${message.id || officialAnswer.toLowerCase()}`;
+        if (!this.answeredMessageKeys.has(passiveDedupKey)) {
+          this.rememberBounded(this.answeredMessageKeys, passiveDedupKey);
+
+          try {
+            if (this.customDictionary) {
+              this.customDictionary[lastQuestion.category][lastQuestion.question] = officialAnswer;
+            } else {
+              await this.dictionaryStore.upsertEntry(
+                lastQuestion.category,
+                lastQuestion.question,
+                officialAnswer,
+              );
+            }
+          } catch {
+            // Keep MongoDB upsert flowing even if local JSON write fails
+          }
+
+          try {
+            await this.mongoPersistence?.persistMinigameEntry(
+              lastQuestion.category,
+              lastQuestion.question,
+              officialAnswer,
+              undefined,
+              'manual',
+            );
+          } catch (err) {
+            context.diagnosticEngine?.recordError(
+              `minigames:${lastQuestion.category}`,
+              'Error en auto-aprendizaje pasivo hacia MongoDB',
+              err instanceof Error ? err.message : String(err),
+              { accountId: context.account.id },
+            );
+          }
+
+          this.resolvePendingQuestion({
+            category: lastQuestion.category,
+            questionText: lastQuestion.question,
+          });
+
+          context.logger.success(
+            `🧠 Auto-aprendizaje pasivo [${lastQuestion.category}]: "${lastQuestion.question}" -> "${officialAnswer}"`,
+            {
+              minigameType: lastQuestion.category,
+              question: lastQuestion.question,
+              answer: officialAnswer,
+              channelId: message.channelId,
+              passive: true,
+            },
+          );
+
+          return {
+            detected: true,
+            type: lastQuestion.category,
+            answered: false,
+            skippedReason: 'result-message',
+            learnedQuestion: lastQuestion.question,
+            learnedAnswer: officialAnswer,
+          };
+        }
+      }
+
       return {
         detected: false,
         type: null,
@@ -244,7 +360,8 @@ export class MinigameAutoResponder extends EventEmitter {
       };
     }
 
-    const detectedType = options.expectedType ?? detectMinigameType(message);
+    const parsedExact = parseSotanoMinigameMessage(message);
+    const detectedType = options.expectedType ?? parsedExact?.category ?? detectMinigameType(message);
     const match = findMinigameAnswer(message, detectedType, this.getActiveDictionary());
     const effectiveType = match?.type ?? detectedType;
 
@@ -255,6 +372,20 @@ export class MinigameAutoResponder extends EventEmitter {
         answered: false,
         skippedReason: 'not-minigame',
       };
+    }
+
+    const extractedQuestion = parsedExact?.question || extractMinigameQuestionText(message) || rawText;
+    const compactQuestion = extractedQuestion.replace(/\s+/g, ' ').trim();
+
+    // Always track last active question per channel for passive auto-learning / auto-correction
+    if (message.channelId && compactQuestion) {
+      this.lastQuestionByChannel.set(message.channelId, {
+        category: effectiveType,
+        question: compactQuestion,
+        channelId: message.channelId,
+        botAuthorId: message.authorId,
+        detectedAt: Date.now(),
+      });
     }
 
     if (!options.bypassEnabledCheck && !isMinigameEnabledForAccount(effectiveType, context)) {
@@ -290,9 +421,6 @@ export class MinigameAutoResponder extends EventEmitter {
       });
     }
 
-    const extractedQuestion = extractMinigameQuestionText(message) || rawText;
-    const compactQuestion = extractedQuestion.replace(/\s+/g, ' ').trim();
-
     // 1b. Direct MongoDB lookup in case another instance or seed populated MinigameEntry
     if (this.mongoPersistence?.isActive()) {
       try {
@@ -327,9 +455,17 @@ export class MinigameAutoResponder extends EventEmitter {
     const normKey = normalizeMinigameKey(effectiveType, compactQuestion) || compactQuestion.toLowerCase();
     const geminiLockKey = `${context.account.id}:${effectiveType}:${message.id || normKey}`;
 
-    if (!this.inFlightGeminiKeys.has(geminiLockKey)) {
-      this.inFlightGeminiKeys.add(geminiLockKey);
-      try {
+    if (this.inFlightGeminiKeys.has(geminiLockKey)) {
+      return {
+        detected: true,
+        type: effectiveType,
+        answered: false,
+        skippedReason: 'duplicate-message',
+      };
+    }
+
+    this.inFlightGeminiKeys.add(geminiLockKey);
+    try {
         const enabledButtons = context.interactionHelper.findEnabledButtons(message);
         const buttonOptions = enabledButtons
           .map((b) => b.label?.trim() ?? '')
@@ -432,7 +568,6 @@ export class MinigameAutoResponder extends EventEmitter {
       } finally {
         this.inFlightGeminiKeys.delete(geminiLockKey);
       }
-    }
 
     // 3. Unknown question fallback (Gemini unavailable or failed): log into Terminal 3 & emit live-learning WS event
     const unknownKey = `${effectiveType}::${message.id || extractedQuestion.toLowerCase()}`;
@@ -565,7 +700,11 @@ export class MinigameAutoResponder extends EventEmitter {
         messageId: message.id,
       },
     );
-    await context.sendMessage(answer, message.channelId);
+    if (context.sendImmediateMessage) {
+      await context.sendImmediateMessage(answer, message.channelId);
+    } else {
+      await context.sendMessage(answer, message.channelId);
+    }
     return {
       detected: true,
       type,
@@ -674,18 +813,20 @@ abstract class BaseSotanoMinigameCommandModule extends BaseCommandModule {
         if (settled) return;
         if (incoming.channelId !== context.channelId) return;
 
-        const cooldownSec = context.interactionHelper.detectCooldownSec(incoming);
-        if (cooldownSec !== null) {
-          context.logger.warn(
-            `[minigames:${this.minigameType}] Cooldown detectado: ${cooldownSec}s restantes.`,
-          );
-          finish({
-            status: 'cooldown',
-            cooldownRemainingSec: cooldownSec,
-            nextDelaySec: cooldownSec,
-            message: `Cooldown detectado (${cooldownSec}s)`,
-          });
-          return;
+        if (parseSotanoMinigameMessage(incoming) === null) {
+          const cooldownSec = context.interactionHelper.detectCooldownSec(incoming);
+          if (cooldownSec !== null) {
+            context.logger.warn(
+              `[minigames:${this.minigameType}] Cooldown detectado: ${cooldownSec}s restantes.`,
+            );
+            finish({
+              status: 'cooldown',
+              cooldownRemainingSec: cooldownSec,
+              nextDelaySec: cooldownSec,
+              message: `Cooldown detectado (${cooldownSec}s)`,
+            });
+            return;
+          }
         }
 
         const handled = await responder.handleMessageEvent(eventType, incoming, context, {

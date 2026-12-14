@@ -34,6 +34,11 @@ export interface CommandLogger {
   success(message: string, metadata?: Record<string, unknown>): ConsoleLog;
 }
 
+export interface SendMessageOptions {
+  /** Skip `/typing` and artificial typing delay for instant minigame answers. */
+  immediate?: boolean;
+}
+
 export interface WaitForResponseOptions {
   channelId?: string;
   timeoutMs?: number;
@@ -80,7 +85,12 @@ export interface CommandContext extends CommandLifecycleContext {
   minigameResponder?: MinigameAutoResponder;
   readonly isDryRun: boolean;
 
-  sendMessage(content: string, channelId?: string): Promise<BotMessage | null>;
+  sendMessage(
+    content: string,
+    channelId?: string,
+    options?: SendMessageOptions,
+  ): Promise<BotMessage | null>;
+  sendImmediateMessage?(content: string, channelId?: string): Promise<BotMessage | null>;
   waitForNekotinaResponse(options?: WaitForResponseOptions): Promise<BotMessage | null>;
   sendAndWait(content: string, options?: WaitForResponseOptions): Promise<BotMessage | null>;
   subscribeToMessageEvents(handler: (event: LiveMessageEvent) => void): () => void;
@@ -161,7 +171,12 @@ export interface CreateCommandContextOptions {
   casinoStatsStore?: CasinoSessionStatsStore;
   sotanoBalanceStore?: SotanoBalanceStore;
   minigameResponder?: MinigameAutoResponder;
-  sendMessage: (content: string, channelId: string) => Promise<BotMessage | null>;
+  sendMessage: (
+    content: string,
+    channelId: string,
+    options?: SendMessageOptions,
+  ) => Promise<BotMessage | null>;
+  sendImmediateMessage?: (content: string, channelId: string) => Promise<BotMessage | null>;
   waitForNekotinaResponse: (options?: WaitForResponseOptions) => Promise<BotMessage | null>;
   subscribeToMessageEvents?: MessageEventSubscriber;
   onScheduleChain?: (
@@ -182,9 +197,13 @@ export function createCommandContext(options: CreateCommandContextOptions): Comm
   );
   const randomFn = options.randomFn ?? Math.random;
 
-  const sendMessage = (content: string, channelId?: string): Promise<BotMessage | null> => {
+  const sendMessage = (
+    content: string,
+    channelId?: string,
+    sendOptions?: SendMessageOptions,
+  ): Promise<BotMessage | null> => {
     const targetChannel = channelId ?? resolved.channelId;
-    return options.sendMessage(content, targetChannel);
+    return options.sendMessage(content, targetChannel, sendOptions);
   };
 
   const waitForNekotinaResponse = (
@@ -256,6 +275,10 @@ export function createCommandContext(options: CreateCommandContextOptions): Comm
     sotanoBalanceStore: options.sotanoBalanceStore,
     minigameResponder: options.minigameResponder,
     sendMessage,
+    sendImmediateMessage: options.sendImmediateMessage
+      ? (content: string, channelId?: string) =>
+          options.sendImmediateMessage!(content, channelId ?? resolved.channelId)
+      : undefined,
     waitForNekotinaResponse,
     sendAndWait,
     subscribeToMessageEvents: options.subscribeToMessageEvents ?? (() => () => undefined),

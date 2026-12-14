@@ -30,7 +30,10 @@
     "¿Quién desarrolló la teoría de la relatividad?": "Albert Einstein",
     "¿Cuál es el idioma más hablado en el mundo por hablantes nativos?": "Chino mandarín",
     "¿Cuántos lados tiene un dodecágono?": "12",
-    "¿Quién descubrió la penicilina?": "Alexander Fleming."
+    "¿Quién descubrió la penicilina?": "Alexander Fleming.",
+    "¿Quién pintó La última cena?": "Leonardo Da Vinci",
+    "¿Cuál es la moneda oficial del Reino Unido?": "Libra esterlina",
+    "¿Cuál es el mamífero más grande del planeta?": "Ballena"
   },
   "emoji": {
     "🦁👑": "El Rey León",
@@ -57,7 +60,10 @@
     "🎸💀🇲🇽": "Coco",
     "🧠😢😡😊": "Intensamente",
     "🕶️💊💻": "Matrix",
-    "⏰🚗⚡": "Volver al futuro"
+    "⏰🚗⚡": "Volver al futuro",
+    "🦇 🚗 🃏 🌃": "Batman",
+    "🦖 🏝️ 🧬 🚙": "Jurassic Park",
+    "🏐 🐦‍⬛ 🧡 🤾‍♂️": "Haikyuu"
   },
   "pelicula": {
     "Un joven león huye de su reino tras la muerte de su padre y regresa para reclamar su trono": "El Rey León",
@@ -79,7 +85,10 @@
     "Un juguete vaquero siente celos de la llegada de un guardián espacial": "Toy Story",
     "Un panda torpe es elegido como el Guerrero Dragón": "Kung Fu Panda",
     "Un general romano traicionado busca venganza como gladiador": "Gladiador",
-    "Un multimillonario enmascarado protege Gotham City del Joker": "El Caballero Oscuro"
+    "Un multimillonario enmascarado protege Gotham City del Joker": "El Caballero Oscuro",
+    "Un ex-marine parapléjico controla un cuerpo biológico azul en el planeta Pandora.": "Avatar",
+    "Un niño es olvidado accidentalmente por su familia en Navidad y defiende su casa de dos ladrones.": "Mi Pobre Angelito",
+    "Un arqueólogo aventurero busca reliquias históricas usando un sombrero Fedora y un látigo.": "Indiana Jones"
   },
   "anime": {
     "Un joven ninja rubio sueña con convertirse en Hokage de su aldea": "Naruto",
@@ -101,6 +110,9 @@
     "Un estudiante universitario se convierte en mitad ghoul tras un accidente": "Tokyo Ghoul",
     "Un niño de diez años viaja por el mundo capturando criaturas para ser maestro": "Pokémon",
     "Un joven entra en un torneo de fútbol egoísta para crear al mejor delantero de Japón": "Blue Lock",
-    "Una joven pianista y un prodigio del piano superan sus traumas a través de la música": "Your Lie in April"
+    "Una joven pianista y un prodigio del piano superan sus traumas a través de la música": "Your Lie in April",
+    "Dos hermanos alquimistas buscan la Piedra Filosofal tras perder partes de sus cuerpos.": "Fullmetal Alchemist",
+    "Un niño sale de su isla para hacer el examen de Cazador y encontrar a su padre.": "Hunter X Hunter",
+    "Cazarrecompensas espaciales viajan en la nave Bebop atrapando criminales por todo el sistema solar.": "Cowboy Bebop"
   }
 }

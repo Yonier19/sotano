@@ -64,6 +64,8 @@ export interface BotMessage {
   channelId: string;
   guildId?: string;
   authorId?: string;
+  authorBot?: boolean;
+  authorUsername?: string;
   applicationId?: string;
   flags?: number;
   content: string;
