@@ -10,5 +10,6 @@ export {
   MinigameEntryModel,
   type IMinigameEntry,
   type MinigameCategory,
+  type MinigameEntrySource,
   type MinigameEntryDocument,
 } from './MinigameEntry.js';

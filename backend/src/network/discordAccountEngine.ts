@@ -73,6 +73,8 @@ export interface DiscordAccountEngineDeps {
   typingDelayMsRange?: [number, number];
   responseTimeoutMs?: number;
   commandExecutionTimeoutMs?: number;
+  /** Fixed continuous dispatch loop cadence in ms (default: 5000ms -> 1 command every 5s). */
+  dispatchCadenceMs?: number;
 }
 
 export interface AccountEngineStatus {
@@ -122,6 +124,7 @@ export class DiscordAccountEngine {
   private readonly typingDelayMsRange: [number, number];
   private readonly responseTimeoutMs: number;
   private readonly commandExecutionTimeoutMs: number;
+  private readonly dispatchCadenceMs: number;
   private readonly minigameResponder: MinigameAutoResponder;
 
   private running = false;
@@ -129,6 +132,7 @@ export class DiscordAccountEngine {
   private ws: WebSocket | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private dispatcherTimer: ReturnType<typeof setInterval> | null = null;
   private lastSequence: number | null = null;
   private heartbeatAcked = true;
   private reconnectAttempts = 0;
@@ -137,6 +141,9 @@ export class DiscordAccountEngine {
   private readonly commandTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly scheduledIntervalSecByCommand = new Map<string, number>();
   private readonly inFlightCommands = new Set<string>();
+  private readonly readyQueue: string[] = [];
+  private roundRobinCursor = 0;
+  private lastDispatchedAt = 0;
   private readonly pendingWaiters: PendingWaiter[] = [];
   private readonly messageEventListeners = new Set<(event: LiveMessageEvent) => void>();
   private readonly channelGuildCache = new Map<string, string>();
@@ -161,6 +168,7 @@ export class DiscordAccountEngine {
     this.typingDelayMsRange = deps.typingDelayMsRange ?? [450, 1250];
     this.responseTimeoutMs = deps.responseTimeoutMs ?? 12_000;
     this.commandExecutionTimeoutMs = deps.commandExecutionTimeoutMs ?? 28_000;
+    this.dispatchCadenceMs = Math.max(50, deps.dispatchCadenceMs ?? 5_000);
     this.minigameResponder = deps.minigameResponder ?? new MinigameAutoResponder();
   }
 
@@ -228,18 +236,28 @@ export class DiscordAccountEngine {
       this.deps.interactionHelper.setSessionId(this.accountId, `dry-run-${this.accountId}`);
       logger.info(`Motor iniciado en modo simulación (dry-run) para "${profile.alias}".`);
       this.scheduleInitialCommands();
+      this.startContinuousDispatcher();
       this.startGolemMonitor();
       return;
     }
 
-    await this.connectGateway();
+    try {
+      await this.connectGateway();
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      logger.error(`Error inicial conectando Gateway (el motor seguirá reintentando): ${detail}`);
+      this.deps.diagnosticEngine.recordError('gateway', 'Initial Gateway connect failed', detail, {
+        accountId: this.accountId,
+      });
+    }
     this.scheduleInitialCommands();
+    this.startContinuousDispatcher();
     this.startGolemMonitor();
   }
 
   async stop(): Promise<void> {
     this.running = false;
-    this.clearAllTimers();
+    this.clearAllTimers(true);
     this.deps.scheduleStateStore.clearAccount(this.accountId);
     this.flushWaiters();
     await this.disconnectGateway();
@@ -251,6 +269,10 @@ export class DiscordAccountEngine {
     return this.commandTimers.size;
   }
 
+  isDispatcherActive(): boolean {
+    return this.dispatcherTimer !== null;
+  }
+
   private clearCommandTimers(): void {
     for (const timer of this.commandTimers.values()) {
       clearTimeout(timer);
@@ -258,11 +280,16 @@ export class DiscordAccountEngine {
     this.commandTimers.clear();
   }
 
-  private clearAllTimers(): void {
+  private clearAllTimers(includeDispatcher = false): void {
     this.clearCommandTimers();
     this.scheduledIntervalSecByCommand.clear();
     this.inFlightCommands.clear();
+    this.readyQueue.length = 0;
 
+    if (includeDispatcher && this.dispatcherTimer) {
+      clearInterval(this.dispatcherTimer);
+      this.dispatcherTimer = null;
+    }
     if (this.golemTimer) {
       clearInterval(this.golemTimer);
       this.golemTimer = null;
@@ -275,6 +302,116 @@ export class DiscordAccountEngine {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
+  }
+
+  /**
+   * Starts the uninterrupted 5-second continuous command dispatcher loop.
+   * Each tick is fully isolated in try/catch and launches commands without blocking
+   * subsequent ticks, ensuring commands keep flowing even after network/HTTP/Gemini failures.
+   */
+  private startContinuousDispatcher(): void {
+    if (this.dispatcherTimer) {
+      clearInterval(this.dispatcherTimer);
+      this.dispatcherTimer = null;
+    }
+    this.dispatcherTimer = setInterval(() => {
+      this.runDispatcherTick();
+    }, this.dispatchCadenceMs);
+  }
+
+  private enqueueReadyCommand(commandId: string): void {
+    if (!this.readyQueue.includes(commandId)) {
+      this.readyQueue.push(commandId);
+    }
+  }
+
+  private runDispatcherTick(): void {
+    try {
+      if (!this.running) return;
+      const profile = this.getAccountProfile();
+      if (!profile || !profile.enabled || profile.pausedByCaptcha) return;
+
+      const now = Date.now();
+      const commands = this.getEffectiveCommands(profile);
+      const activeNonChained: BotCommand[] = [];
+
+      for (const cmd of commands) {
+        const resolved = resolveAccountCommand(profile, cmd);
+        if (!resolved.enabled || cmd.chainAfterId) continue;
+        activeNonChained.push(cmd);
+
+        if (this.inFlightCommands.has(cmd.id)) continue;
+
+        const effectiveIntervalSec = this.resolveEffectiveIntervalSec(profile, cmd);
+        const lastExecutedAt = this.deps.scheduleStateStore.getLastExecuted(this.accountId, cmd.id);
+        const nextRunAt = this.deps.scheduleStateStore.getNextRun(this.accountId, cmd.id);
+        const minDueFromLast =
+          lastExecutedAt !== null ? lastExecutedAt + Math.round(effectiveIntervalSec * 1000) : 0;
+        const dueAt = Math.max(nextRunAt ?? 0, minDueFromLast);
+
+        if (dueAt <= now) {
+          this.enqueueReadyCommand(cmd.id);
+        }
+      }
+
+      if (activeNonChained.length === 0) return;
+
+      this.dispatchNextReadyCommand(activeNonChained.map((c) => c.id));
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      this.getLogger('dispatcher').error(
+        `Error aislado en despachador continuo de 5s (el bucle continúa): ${detail}`,
+      );
+      this.deps.diagnosticEngine.recordError(
+        'dispatcher',
+        'Dispatcher tick error',
+        detail,
+        { accountId: this.accountId },
+      );
+    }
+  }
+
+  private dispatchNextReadyCommand(activeIds?: string[]): boolean {
+    if (!this.running || this.readyQueue.length === 0) return false;
+
+    const allowedSet = activeIds ? new Set(activeIds) : null;
+    const queueLen = this.readyQueue.length;
+    const startIdx = this.roundRobinCursor % queueLen;
+
+    for (let offset = 0; offset < queueLen; offset += 1) {
+      const idx = (startIdx + offset) % this.readyQueue.length;
+      const candidateId = this.readyQueue[idx]!;
+
+      if (allowedSet && !allowedSet.has(candidateId)) {
+        this.readyQueue.splice(idx, 1);
+        return this.dispatchNextReadyCommand(activeIds);
+      }
+
+      if (this.inFlightCommands.has(candidateId)) {
+        continue;
+      }
+
+      this.readyQueue.splice(idx, 1);
+      this.roundRobinCursor = (idx + 1) % Math.max(1, this.readyQueue.length);
+      this.lastDispatchedAt = Date.now();
+
+      // Fire non-blocking so the 5-second interval is never stalled by slow responses or errors
+      void this.runCommandById(candidateId, { fromScheduler: true }).catch((err) => {
+        const detail = err instanceof Error ? err.message : String(err);
+        this.getLogger('dispatcher').error(
+          `Excepción aislada despachando "${candidateId}" (el motor continúa): ${detail}`,
+        );
+        this.deps.diagnosticEngine.recordError(
+          'dispatcher',
+          `Unhandled command error (${candidateId})`,
+          detail,
+          { accountId: this.accountId, commandId: candidateId },
+        );
+      });
+      return true;
+    }
+
+    return false;
   }
 
   private flushWaiters(): void {
@@ -637,11 +774,32 @@ export class DiscordAccountEngine {
       return;
     }
 
-    // 2. Check ExtraLife loss and SótanoBotAPP minigames on both MESSAGE_CREATE and MESSAGE_UPDATE
-    await this.enqueue(async () => {
-      await this.deps.extraLifeManager.handleMessageEvent(eventType, message, ctx);
-      await this.minigameResponder.handleMessageEvent(eventType, message, ctx);
-    });
+    // 2. Handle ExtraLife loss and SótanoBotAPP minigames (with Gemini fallback) in parallel,
+    // outside `actionQueue` and isolated in try/catch so the 5-second command dispatcher never stalls.
+    await Promise.allSettled([
+      (async () => {
+        try {
+          await this.deps.extraLifeManager.handleMessageEvent(eventType, message, ctx);
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          this.getLogger('extraLife').error(`Error aislado en ExtraLife: ${detail}`);
+          this.deps.diagnosticEngine.recordError('extraLife', 'ExtraLife handler failed', detail, {
+            accountId: this.accountId,
+          });
+        }
+      })(),
+      (async () => {
+        try {
+          await this.minigameResponder.handleMessageEvent(eventType, message, ctx);
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          this.getLogger('minigames').error(`Error aislado en minijuegos/Gemini: ${detail}`);
+          this.deps.diagnosticEngine.recordError('minigames', 'Minigame handler failed', detail, {
+            accountId: this.accountId,
+          });
+        }
+      })(),
+    ]);
   }
 
   // --- REST v9 Messaging with /typing + natural delay & dry-run support ---
@@ -897,7 +1055,16 @@ export class DiscordAccountEngine {
 
     const timer = setTimeout(() => {
       this.commandTimers.delete(commandId);
-      void this.enqueue(() => this.runCommandById(commandId, { fromScheduler: true }));
+      if (!this.running) return;
+      this.enqueueReadyCommand(commandId);
+
+      // Dispatch immediately if the 5-second cadence window (or shorter command interval) has elapsed;
+      // otherwise the continuous 5-second dispatcher tick will pick it up on the very next cycle.
+      const intervalSec = this.scheduledIntervalSecByCommand.get(commandId) ?? 5;
+      const effectiveCadenceMs = Math.min(this.dispatchCadenceMs, Math.max(50, intervalSec * 1000));
+      if (Date.now() - this.lastDispatchedAt >= effectiveCadenceMs) {
+        this.dispatchNextReadyCommand();
+      }
     }, safeDelayMs);
 
     this.commandTimers.set(commandId, timer);

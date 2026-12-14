@@ -1,12 +1,14 @@
 import mongoose, { Schema, type HydratedDocument, type Model } from 'mongoose';
 
 export type MinigameCategory = 'trivia' | 'emoji' | 'pelicula' | 'anime';
+export type MinigameEntrySource = 'gemini' | 'manual';
 
 export interface IMinigameEntry {
   category: MinigameCategory;
   normalizedQuestion: string;
   question: string;
   answer: string;
+  source?: MinigameEntrySource;
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -36,6 +38,11 @@ const MinigameEntrySchema = new Schema<IMinigameEntry>(
       type: String,
       required: true,
       trim: true,
+    },
+    source: {
+      type: String,
+      enum: ['gemini', 'manual'],
+      default: 'manual',
     },
   },
   {

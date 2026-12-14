@@ -17,7 +17,11 @@ services:
         value: "true"
       - key: MONGODB_URI
         sync: false
+      - key: GEMINI_API_KEY
+        sync: false
       - key: ENCRYPTION_KEY
+        generateValue: true
+      - key: JWT_SECRET
         generateValue: true
       - key: SOTANO_JWT_SECRET
         generateValue: true

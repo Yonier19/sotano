@@ -17,6 +17,7 @@ import { MAX_ACCOUNTS } from '../data/models.js';
 import type { ScheduleStateStore } from '../data/scheduleStateStore.js';
 import { SotanoBalanceStore, type SotanoBalanceState } from '../data/sotanoBalanceStore.js';
 import type { DiagnosticEngine } from '../diagnostic/diagnosticEngine.js';
+import type { MongoPersistenceService } from '../db/mongoPersistenceService.js';
 import { HybridAutoRepairManager } from './autoRepairManager.js';
 import {
   DiscordAccountEngine,
@@ -42,6 +43,7 @@ export interface EngineManagerDeps {
   sotanoBalanceStore?: SotanoBalanceStore;
   minigameResponder?: MinigameAutoResponder;
   minigameDictionaryStore?: MinigameDictionaryStore;
+  mongoPersistence?: MongoPersistenceService;
 }
 
 export interface EngineManagerEvents {
@@ -101,6 +103,7 @@ export class EngineManager extends EventEmitter {
       deps.minigameResponder ??
       new MinigameAutoResponder({
         dictionaryStore: deps.minigameDictionaryStore ?? defaultMinigameDictionaryStore,
+        mongoPersistence: deps.mongoPersistence,
       });
 
     this.missionManager.on('captcha', (alert) => {

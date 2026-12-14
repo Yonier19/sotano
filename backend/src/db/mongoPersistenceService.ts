@@ -81,6 +81,7 @@ export interface MongoPersistenceModels {
   };
   MinigameEntry: {
     find(filter?: Record<string, unknown>): Promise<Array<IMinigameEntry & { _id?: Types.ObjectId }>>;
+    findOne?(filter: Record<string, unknown>): Promise<(IMinigameEntry & { _id?: Types.ObjectId }) | null>;
     findOneAndUpdate(
       filter: Record<string, unknown>,
       update: Record<string, unknown>,
@@ -92,6 +93,7 @@ export interface MongoPersistenceModels {
         normalizedQuestion: string;
         question: string;
         answer: string;
+        source?: 'gemini' | 'manual';
       }>,
     ): Promise<unknown>;
     deleteOne(filter: Record<string, unknown>): Promise<unknown>;
@@ -139,6 +141,10 @@ function createDefaultModels(): MongoPersistenceModels {
         MinigameEntryModel.find(filter).lean().exec() as Promise<
           Array<IMinigameEntry & { _id?: Types.ObjectId }>
         >,
+      findOne: (filter) =>
+        MinigameEntryModel.findOne(filter).lean().exec() as Promise<
+          (IMinigameEntry & { _id?: Types.ObjectId }) | null
+        >,
       findOneAndUpdate: (filter, update, options = {}) =>
         MinigameEntryModel.findOneAndUpdate(filter, update, options).exec(),
       bulkUpsert: async (entries) => {
@@ -153,6 +159,7 @@ function createDefaultModels(): MongoPersistenceModels {
                   normalizedQuestion: e.normalizedQuestion,
                   question: e.question,
                   answer: e.answer,
+                  source: e.source ?? 'manual',
                 },
               },
               upsert: true,
@@ -811,14 +818,43 @@ export class MongoPersistenceService {
   }
 
   /**
+   * Looks up a normalized minigame question directly in MongoDB (`MinigameEntry` collection).
+   */
+  async findMinigameEntry(
+    category: MinigameType,
+    question: string,
+  ): Promise<{ question: string; answer: string; source?: 'gemini' | 'manual' } | null> {
+    if (!this.isActive()) return null;
+    const cleanQ = question.trim();
+    if (!cleanQ) return null;
+    const normalizedQuestion = normalizeMinigameKey(category, cleanQ) || cleanQ.toLowerCase();
+
+    try {
+      const found = this.models.MinigameEntry.findOne
+        ? await this.models.MinigameEntry.findOne({ category, normalizedQuestion })
+        : (await this.models.MinigameEntry.find({ category, normalizedQuestion }))[0] ?? null;
+
+      if (!found?.answer) return null;
+      return {
+        question: found.question,
+        answer: found.answer,
+        source: found.source,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Persists or updates a MinigameEntry in MongoDB (`trivia | emoji | pelicula | anime`)
-   * with its indexed `normalizedQuestion` for fast lookup.
+   * with its indexed `normalizedQuestion` for fast lookup and optional `source` (`gemini` | `manual`).
    */
   async persistMinigameEntry(
     category: MinigameType,
     question: string,
     answer: string,
     previousQuestion?: string,
+    source: 'gemini' | 'manual' = 'manual',
   ): Promise<void> {
     if (!this.isActive()) return;
     const cleanQ = question.trim();
@@ -847,6 +883,7 @@ export class MongoPersistenceService {
             normalizedQuestion,
             question: cleanQ,
             answer: cleanA,
+            source,
           },
         },
         { upsert: true, returnDocument: 'after' },

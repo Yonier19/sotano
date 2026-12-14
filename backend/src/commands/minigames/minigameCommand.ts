@@ -8,6 +8,12 @@ import {
 import { BaseCommandModule, type CommandExecutionResult } from '../../core/commandModule.js';
 import type { BotMessage } from '../../core/interactionHelper.js';
 import type { BotCommand } from '../../data/models.js';
+import type { MongoPersistenceService } from '../../db/mongoPersistenceService.js';
+import {
+  DEFAULT_GEMINI_TIMEOUT_MS,
+  solveMinigameWithGeminiDetailed,
+  type GeminiMinigameSolverFn,
+} from '../../services/geminiSolver.js';
 import {
   defaultMinigameDictionaryStore,
   detectMinigameType,
@@ -16,6 +22,7 @@ import {
   findMatchingAnswerButton,
   findMinigameAnswer,
   isMinigameResultMessage,
+  normalizeMinigameKey,
   type MinigameDictionary,
   type MinigameDictionaryStore,
   type MinigameType,
@@ -42,6 +49,7 @@ export interface MinigameHandleResult {
   type: MinigameType | null;
   answered: boolean;
   answeredVia?: 'chat' | 'button';
+  answerSource?: 'cache' | 'mongodb' | 'gemini';
   clickedCustomId?: string | null;
   answer?: string;
   matchedKey?: string;
@@ -120,16 +128,29 @@ function isMinigameEnabledForAccount(type: MinigameType, context: CommandContext
 export class MinigameAutoResponder extends EventEmitter {
   private readonly customDictionary?: MinigameDictionary;
   private readonly dictionaryStore: MinigameDictionaryStore;
+  private readonly mongoPersistence?: MongoPersistenceService;
+  private readonly geminiSolver: GeminiMinigameSolverFn;
+  private readonly geminiTimeoutMs: number;
   private readonly answeredMessageKeys = new Set<string>();
   private readonly reportedUnknownKeys = new Set<string>();
+  private readonly inFlightGeminiKeys = new Set<string>();
   private readonly pendingQuestions = new Map<string, UnknownMinigameQuestionEvent>();
 
   constructor(
-    options: { dictionary?: MinigameDictionary; dictionaryStore?: MinigameDictionaryStore } = {},
+    options: {
+      dictionary?: MinigameDictionary;
+      dictionaryStore?: MinigameDictionaryStore;
+      mongoPersistence?: MongoPersistenceService;
+      geminiSolver?: GeminiMinigameSolverFn;
+      geminiTimeoutMs?: number;
+    } = {},
   ) {
     super();
     this.customDictionary = options.dictionary;
     this.dictionaryStore = options.dictionaryStore ?? defaultMinigameDictionaryStore;
+    this.mongoPersistence = options.mongoPersistence;
+    this.geminiSolver = options.geminiSolver ?? solveMinigameWithGeminiDetailed;
+    this.geminiTimeoutMs = options.geminiTimeoutMs ?? DEFAULT_GEMINI_TIMEOUT_MS;
   }
 
   getPendingUnknownQuestions(): UnknownMinigameQuestionEvent[] {
@@ -257,74 +278,166 @@ export class MinigameAutoResponder extends EventEmitter {
 
     if (match) {
       this.rememberBounded(this.answeredMessageKeys, dedupKey);
-      const enabledButtons = context.interactionHelper.findEnabledButtons(message);
-
-      if (enabledButtons.length > 0) {
-        const matchedButton = findMatchingAnswerButton(enabledButtons, match.answer);
-        if (matchedButton) {
-          context.logger.success(
-            `[minigames:${match.type}] Coincidencia (${match.matchMode}, ${eventType}) -> pulsando botón "${matchedButton.label ?? matchedButton.custom_id ?? match.answer}".`,
-            {
-              minigameType: match.type,
-              matchedKey: match.matchedKey,
-              answer: match.answer,
-              buttonLabel: matchedButton.label,
-              custom_id: matchedButton.custom_id,
-              messageId: message.id,
-            },
-          );
-          await context.interactionHelper.clickButton(message, matchedButton);
-          return {
-            detected: true,
-            type: match.type,
-            answered: true,
-            answeredVia: 'button',
-            clickedCustomId: matchedButton.custom_id ?? null,
-            answer: match.answer,
-            matchedKey: match.matchedKey,
-          };
-        }
-
-        // Buttons present but none matched expected label: report to Terminal 3 and fallback to chat
-        const labels = enabledButtons.map((b) => b.label ?? b.custom_id ?? '(sin etiqueta)').join(', ');
-        context.diagnosticEngine?.recordUnhandled(
-          `minigames:${match.type}`,
-          `Botón de respuesta no encontrado (${match.type})`,
-          `Respuesta esperada="${match.answer}", pero botones disponibles=[${labels}]. Se envía respuesta por chat como respaldo.`,
-          {
-            accountId: context.account.id,
-            commandId: MINIGAME_COMMAND_ID_BY_TYPE[match.type],
-            sample: { answer: match.answer, buttons: enabledButtons },
-          },
-        );
-      }
-
-      context.logger.success(
-        `[minigames:${match.type}] Coincidencia (${match.matchMode}, ${eventType}) -> respondiendo "${match.answer}" inmediatamente por chat.`,
-        {
-          minigameType: match.type,
-          matchedKey: match.matchedKey,
-          answer: match.answer,
-          messageId: message.id,
-        },
-      );
-      await context.sendMessage(match.answer, message.channelId);
-      return {
-        detected: true,
+      return this.deliverAnswer({
         type: match.type,
-        answered: true,
-        answeredVia: 'chat',
         answer: match.answer,
         matchedKey: match.matchedKey,
-      };
+        matchMode: match.matchMode,
+        answerSource: 'cache',
+        eventType,
+        message,
+        context,
+      });
     }
 
-    // Unknown question: log into DiagnosticEngine (Terminal 3) and emit live-learning event
     const extractedQuestion = extractMinigameQuestionText(message) || rawText;
+    const compactQuestion = extractedQuestion.replace(/\s+/g, ' ').trim();
+
+    // 1b. Direct MongoDB lookup in case another instance or seed populated MinigameEntry
+    if (this.mongoPersistence?.isActive()) {
+      try {
+        const dbEntry = await this.mongoPersistence.findMinigameEntry(effectiveType, compactQuestion);
+        if (dbEntry?.answer) {
+          this.rememberBounded(this.answeredMessageKeys, dedupKey);
+          // Warm hot cache for zero-latency subsequent lookups
+          if (this.customDictionary) {
+            this.customDictionary[effectiveType][dbEntry.question] = dbEntry.answer;
+          } else {
+            await this.dictionaryStore
+              .upsertEntry(effectiveType, dbEntry.question, dbEntry.answer)
+              .catch(() => undefined);
+          }
+          return this.deliverAnswer({
+            type: effectiveType,
+            answer: dbEntry.answer,
+            matchedKey: dbEntry.question,
+            matchMode: 'mongodb',
+            answerSource: 'mongodb',
+            eventType,
+            message,
+            context,
+          });
+        }
+      } catch {
+        // Non-fatal: proceed to Gemini fallback / manual learning
+      }
+    }
+
+    // 2. Gemini fallback when question is not yet cached in MongoDB / dictionary
+    const normKey = normalizeMinigameKey(effectiveType, compactQuestion) || compactQuestion.toLowerCase();
+    const geminiLockKey = `${context.account.id}:${effectiveType}:${message.id || normKey}`;
+
+    if (!this.inFlightGeminiKeys.has(geminiLockKey)) {
+      this.inFlightGeminiKeys.add(geminiLockKey);
+      try {
+        const enabledButtons = context.interactionHelper.findEnabledButtons(message);
+        const buttonOptions = enabledButtons
+          .map((b) => b.label?.trim() ?? '')
+          .filter((label) => label.length > 0);
+
+        const geminiResult = await this.geminiSolver({
+          category: effectiveType,
+          question: compactQuestion,
+          options: buttonOptions.length > 0 ? buttonOptions : undefined,
+          timeoutMs: this.geminiTimeoutMs,
+        });
+
+        if (geminiResult.answer) {
+          this.rememberBounded(this.answeredMessageKeys, dedupKey);
+          const delivered = await this.deliverAnswer({
+            type: effectiveType,
+            answer: geminiResult.answer,
+            matchedKey: compactQuestion,
+            matchMode: 'gemini',
+            answerSource: 'gemini',
+            eventType,
+            message,
+            context,
+          });
+
+          // Automatically cache in memory/disk AND MongoDB with source: "gemini"
+          try {
+            if (this.customDictionary) {
+              this.customDictionary[effectiveType][compactQuestion] = geminiResult.answer;
+            } else {
+              await this.dictionaryStore.upsertEntry(
+                effectiveType,
+                compactQuestion,
+                geminiResult.answer,
+              );
+            }
+          } catch {
+            // Keep MongoDB & Discord answer flowing even if local JSON write fails
+          }
+
+          try {
+            await this.mongoPersistence?.persistMinigameEntry(
+              effectiveType,
+              compactQuestion,
+              geminiResult.answer,
+              undefined,
+              'gemini',
+            );
+          } catch (persistErr) {
+            context.diagnosticEngine?.recordError(
+              `minigames:${effectiveType}`,
+              'Error guardando respuesta de Gemini en MongoDB',
+              persistErr instanceof Error ? persistErr.message : String(persistErr),
+              { accountId: context.account.id },
+            );
+          }
+
+          context.logger.success(
+            `🤖 Gemini resolvió y guardó [${effectiveType}]: "${geminiResult.answer}"`,
+            {
+              minigameType: effectiveType,
+              question: compactQuestion,
+              answer: geminiResult.answer,
+              source: 'gemini',
+              answeredVia: delivered.answeredVia,
+            },
+          );
+
+          return delivered;
+        }
+
+        if (geminiResult.error) {
+          context.logger.warn(
+            `[minigames:${effectiveType}] Respaldo Gemini falló (${geminiResult.error}); derivando a aprendizaje manual.`,
+          );
+          context.diagnosticEngine?.recordError(
+            `minigames:${effectiveType}`,
+            `Fallo en respaldo Gemini (${effectiveType})`,
+            geminiResult.error,
+            {
+              accountId: context.account.id,
+              commandId: MINIGAME_COMMAND_ID_BY_TYPE[effectiveType],
+            },
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        context.logger.warn(
+          `[minigames:${effectiveType}] Error inesperado en Gemini (${msg}); derivando a aprendizaje manual.`,
+        );
+        context.diagnosticEngine?.recordError(
+          `minigames:${effectiveType}`,
+          `Excepción en respaldo Gemini (${effectiveType})`,
+          msg,
+          {
+            accountId: context.account.id,
+            commandId: MINIGAME_COMMAND_ID_BY_TYPE[effectiveType],
+          },
+        );
+      } finally {
+        this.inFlightGeminiKeys.delete(geminiLockKey);
+      }
+    }
+
+    // 3. Unknown question fallback (Gemini unavailable or failed): log into Terminal 3 & emit live-learning WS event
     const unknownKey = `${effectiveType}::${message.id || extractedQuestion.toLowerCase()}`;
     if (!this.reportedUnknownKeys.has(unknownKey)) {
       this.rememberBounded(this.reportedUnknownKeys, unknownKey);
-      const compactQuestion = extractedQuestion.replace(/\s+/g, ' ').trim();
       const shortTitle = compactQuestion.slice(0, 90);
       const suggestedEntry = `${JSON.stringify(compactQuestion)}: "TU_RESPUESTA_AQUI",`;
       const detail = `Pregunta nueva sin respuesta en minigames-db.json | tipo=${effectiveType} | evento=${eventType} | texto="${compactQuestion.slice(
@@ -383,6 +496,84 @@ export class MinigameAutoResponder extends EventEmitter {
       type: effectiveType,
       answered: false,
       unknownQuestion: extractedQuestion,
+    };
+  }
+
+  private async deliverAnswer(params: {
+    type: MinigameType;
+    answer: string;
+    matchedKey: string;
+    matchMode: string;
+    answerSource: 'cache' | 'mongodb' | 'gemini';
+    eventType: 'MESSAGE_CREATE' | 'MESSAGE_UPDATE';
+    message: BotMessage;
+    context: CommandContext;
+  }): Promise<MinigameHandleResult> {
+    const { type, answer, matchedKey, matchMode, answerSource, eventType, message, context } =
+      params;
+    const enabledButtons = context.interactionHelper.findEnabledButtons(message);
+
+    if (enabledButtons.length > 0) {
+      const matchedButton = findMatchingAnswerButton(enabledButtons, answer);
+      if (matchedButton) {
+        context.logger.success(
+          `[minigames:${type}] Coincidencia (${matchMode}, ${eventType}) -> pulsando botón "${matchedButton.label ?? matchedButton.custom_id ?? answer}".`,
+          {
+            minigameType: type,
+            matchedKey,
+            answer,
+            answerSource,
+            buttonLabel: matchedButton.label,
+            custom_id: matchedButton.custom_id,
+            messageId: message.id,
+          },
+        );
+        await context.interactionHelper.clickButton(message, matchedButton);
+        return {
+          detected: true,
+          type,
+          answered: true,
+          answeredVia: 'button',
+          answerSource,
+          clickedCustomId: matchedButton.custom_id ?? null,
+          answer,
+          matchedKey,
+        };
+      }
+
+      // Buttons present but none matched expected label: report to Terminal 3 and fallback to chat
+      const labels = enabledButtons.map((b) => b.label ?? b.custom_id ?? '(sin etiqueta)').join(', ');
+      context.diagnosticEngine?.recordUnhandled(
+        `minigames:${type}`,
+        `Botón de respuesta no encontrado (${type})`,
+        `Respuesta esperada="${answer}", pero botones disponibles=[${labels}]. Se envía respuesta por chat como respaldo.`,
+        {
+          accountId: context.account.id,
+          commandId: MINIGAME_COMMAND_ID_BY_TYPE[type],
+          sample: { answer, buttons: enabledButtons },
+        },
+      );
+    }
+
+    context.logger.success(
+      `[minigames:${type}] Coincidencia (${matchMode}, ${eventType}) -> respondiendo "${answer}" inmediatamente por chat.`,
+      {
+        minigameType: type,
+        matchedKey,
+        answer,
+        answerSource,
+        messageId: message.id,
+      },
+    );
+    await context.sendMessage(answer, message.channelId);
+    return {
+      detected: true,
+      type,
+      answered: true,
+      answeredVia: 'chat',
+      answerSource,
+      answer,
+      matchedKey,
     };
   }
 }

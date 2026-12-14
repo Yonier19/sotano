@@ -188,6 +188,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
       commandRegistry,
       diagnosticEngine,
       minigameDictionaryStore,
+      mongoPersistence,
     });
 
   let activeUserId: string | null = null;

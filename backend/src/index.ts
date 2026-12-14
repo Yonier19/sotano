@@ -96,6 +96,7 @@ async function main(): Promise<void> {
     commandRegistry,
     diagnosticEngine,
     minigameDictionaryStore,
+    mongoPersistence,
   });
   engineManager.registerProcessShutdownHooks();
 
