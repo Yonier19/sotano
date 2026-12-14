@@ -231,7 +231,7 @@ export class UserAuthStore {
       this.resolvedJwtSecret = this.explicitJwtSecret.trim();
       return this.resolvedJwtSecret;
     }
-    const envSecret = process.env.SOTANO_JWT_SECRET?.trim();
+    const envSecret = (process.env.JWT_SECRET ?? process.env.SOTANO_JWT_SECRET)?.trim();
     if (envSecret) {
       this.resolvedJwtSecret = envSecret;
       return this.resolvedJwtSecret;
@@ -492,6 +492,30 @@ export class UserAuthStore {
       const activeToken = await this.secretStore.getAccountToken(accountId);
       if (activeToken) {
         await this.setUserAccountToken(userId, accountId, activeToken);
+      }
+    }
+  }
+
+  getUserRecordById(userId: string): StoredUserRecord | null {
+    const record = this.users.get(userId);
+    return record ? structuredClone(record) : null;
+  }
+
+  getAllUserRecords(): StoredUserRecord[] {
+    return Array.from(this.users.values()).map((r) => structuredClone(r));
+  }
+
+  /**
+   * Hydrates user records loaded from MongoDB into memory without overwriting newer entries.
+   */
+  hydrateFromRecords(records: StoredUserRecord[]): void {
+    for (const record of records) {
+      const parsed = StoredUserRecordSchema.safeParse(record);
+      if (parsed.success) {
+        this.users.set(parsed.data.id, {
+          ...parsed.data,
+          lastActivityAt: parsed.data.lastActivityAt ?? parsed.data.createdAt,
+        });
       }
     }
   }

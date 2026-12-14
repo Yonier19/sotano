@@ -83,13 +83,17 @@ export function generateBase62ShortCode(
 
 /**
  * Extracts a secret-free reusable configuration snapshot from an AppState.
- * Discord accounts and tokens are strictly excluded.
+ * Discord accounts, tokens, and private channel IDs are strictly excluded.
  */
 export function extractPresetConfig(state: AppState): PresetConfig {
   return PresetConfigSchema.parse({
     settings: state.settings,
     commands: state.commands,
-    golem: state.golem,
+    golem: {
+      ...state.golem,
+      channelId: '',
+      accountIds: [],
+    },
     autoRepair: state.autoRepair,
     extraLife: state.extraLife,
     casino: state.casino,
@@ -99,7 +103,7 @@ export function extractPresetConfig(state: AppState): PresetConfig {
 
 /**
  * Applies a PresetConfig onto an existing AppState while strictly preserving
- * the user's Discord accounts, encrypted tokens, and dryRun setting.
+ * the user's Discord accounts, encrypted tokens, private channel IDs, and dryRun setting.
  */
 export function applyPresetConfigToState(currentState: AppState, config: PresetConfig): AppState {
   const cleanConfig = PresetConfigSchema.parse(config);
@@ -107,7 +111,11 @@ export function applyPresetConfigToState(currentState: AppState, config: PresetC
     ...currentState,
     settings: cleanConfig.settings,
     commands: cleanConfig.commands,
-    golem: cleanConfig.golem,
+    golem: {
+      ...cleanConfig.golem,
+      channelId: currentState.golem.channelId,
+      accountIds: currentState.golem.accountIds,
+    },
     autoRepair: cleanConfig.autoRepair,
     extraLife: cleanConfig.extraLife,
     casino: cleanConfig.casino,
@@ -187,6 +195,18 @@ export class PresetStore {
 
   get size(): number {
     return this.presets.size;
+  }
+
+  /**
+   * Hydrates presets loaded from MongoDB into the in-memory lookup table.
+   */
+  hydrateFromRecords(records: StoredPreset[]): void {
+    for (const record of records) {
+      const parsed = StoredPresetSchema.safeParse(record);
+      if (parsed.success) {
+        this.presets.set(parsed.data.code, parsed.data);
+      }
+    }
   }
 
   private allocateUniqueCode(): string {

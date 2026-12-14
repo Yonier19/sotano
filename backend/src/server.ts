@@ -42,6 +42,10 @@ import {
   type NextRunTimestampByAccountAndCommand,
 } from './data/scheduleStateStore.js';
 import { DiagnosticEngine, type DiagnosticIncident } from './diagnostic/diagnosticEngine.js';
+import {
+  MongoPersistenceService,
+  getDatabaseStatus,
+} from './db/index.js';
 import { EngineManager } from './network/engineManager.js';
 import type { CaptchaAlert } from './network/missionManager.js';
 
@@ -55,6 +59,7 @@ export interface ServerDependencies {
   userAuthStore?: UserAuthStore;
   presetStore?: PresetStore;
   minigameDictionaryStore?: MinigameDictionaryStore;
+  mongoPersistence?: MongoPersistenceService;
   frontendDistPath?: string;
   serveFrontendStatic?: boolean;
 }
@@ -171,6 +176,9 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
     });
   await presetStore.init();
 
+  const mongoPersistence = deps.mongoPersistence ?? new MongoPersistenceService();
+  const detachMongoScheduleListener = mongoPersistence.attachScheduleListener(scheduleStateStore);
+
   const engineManager =
     deps.engineManager ??
     new EngineManager({
@@ -215,6 +223,17 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
         userId,
         current.accounts.map((a) => a.id),
       );
+      if (mongoPersistence.isActive()) {
+        const fullRecord = userAuthStore.getUserRecordById(userId);
+        if (fullRecord) {
+          await mongoPersistence.persistUserAndAccounts(
+            fullRecord,
+            repository.getSecretStore(),
+            scheduleStateStore,
+            (uid, accId) => userAuthStore.getUserAccountToken(uid, accId),
+          );
+        }
+      }
     } catch {
       // Ignore if user record was not initialized
     }
@@ -435,7 +454,9 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
     diagnosticEngine.off('change', onDiagnosticChange);
     engineManager.casinoStatsStore.off('change', onCasinoStatsChange);
     engineManager.sotanoBalanceStore.off('change', onSotanoBalanceChange);
+    detachMongoScheduleListener();
     await engineManager.stopService();
+    await mongoPersistence.flush();
     await new Promise<void>((resolve) => {
       wss.close(() => resolve());
     });
@@ -455,6 +476,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
       activeAccounts,
       connectedClients: wss.clients.size,
       uptimeSec: Math.floor(process.uptime()),
+      database: getDatabaseStatus(),
     };
   };
 
@@ -572,6 +594,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
         user.id,
         state.accounts.map((a) => a.id),
       );
+      await mongoPersistence.persistUserLoginActivity(user.id);
       await engineManager.syncWithState({ forceAll: true });
 
       liveLogStore.append({
@@ -1243,6 +1266,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
       createdByUserId: currentUser?.id,
       createdByUsername: currentUser?.username,
     });
+    await mongoPersistence.persistPreset(preset);
 
     liveLogStore.append({
       level: 'success',
@@ -1357,6 +1381,12 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
       parsed.data.answer,
       parsed.data.previousQuestion,
     );
+    await mongoPersistence.persistMinigameEntry(
+      parsed.data.type as MinigameType,
+      parsed.data.question,
+      parsed.data.answer,
+      parsed.data.previousQuestion,
+    );
     liveLogStore.append({
       level: 'success',
       source: 'minigames',
@@ -1374,6 +1404,10 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
       });
     }
     const updated = await minigameDictionaryStore.deleteEntry(
+      parsed.data.type as MinigameType,
+      parsed.data.question,
+    );
+    await mongoPersistence.deleteMinigameEntry(
       parsed.data.type as MinigameType,
       parsed.data.question,
     );
@@ -1404,6 +1438,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
         questionText,
         answer,
       );
+      await mongoPersistence.persistMinigameEntry(category, questionText, answer);
       engineManager.minigameResponder.resolvePendingQuestion({
         id,
         category,
@@ -1480,6 +1515,12 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
       parsedBody.data.answer,
       parsedBody.data.previousQuestion,
     );
+    await mongoPersistence.persistMinigameEntry(
+      parsedCat.data,
+      parsedBody.data.question,
+      parsedBody.data.answer,
+      parsedBody.data.previousQuestion,
+    );
     return reply.code(201).send({
       ok: true,
       category: parsedCat.data,
@@ -1508,6 +1549,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
         parsedCat.data,
         parsedBody.data.question,
       );
+      await mongoPersistence.deleteMinigameEntry(parsedCat.data, parsedBody.data.question);
       return {
         ok: true,
         category: parsedCat.data,

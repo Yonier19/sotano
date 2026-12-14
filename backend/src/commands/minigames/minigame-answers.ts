@@ -136,6 +136,31 @@ export class MinigameDictionaryStore {
     return this.getAll();
   }
 
+  /**
+   * Hydrates entries loaded from MongoDB (`MinigameEntry` collection) into the live cache.
+   */
+  hydrateFromEntries(
+    entries: Array<{ category: MinigameType; question: string; answer: string }>,
+  ): void {
+    const next: MinigameDictionary = {
+      trivia: {},
+      emoji: {},
+      pelicula: {},
+      anime: {},
+    };
+    for (const entry of entries) {
+      if (!MINIGAME_TYPES.includes(entry.category)) continue;
+      const q = entry.question?.trim();
+      const a = entry.answer?.trim();
+      if (q && a) {
+        next[entry.category][q] = a;
+      }
+    }
+    for (const type of MINIGAME_TYPES) {
+      this.dictionary[type] = next[type];
+    }
+  }
+
   async upsertEntry(
     type: MinigameType,
     question: string,
@@ -202,6 +227,13 @@ export function normalizeEmojiSequence(text: string): string {
     .replace(/\uFE0F/g, '')
     .replace(/\s+/g, '')
     .trim();
+}
+
+/**
+ * Computes the indexed `normalizedQuestion` key used in MongoDB `MinigameEntry`.
+ */
+export function normalizeMinigameKey(type: MinigameType, question: string): string {
+  return type === 'emoji' ? normalizeEmojiSequence(question) : normalizeMinigameText(question);
 }
 
 /**

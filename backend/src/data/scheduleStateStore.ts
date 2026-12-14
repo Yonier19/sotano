@@ -31,6 +31,7 @@ export interface ScheduleUpdatePayload {
 export interface ScheduleStateStoreEvents {
   update: (payload: ScheduleUpdatePayload) => void;
   change: (snapshot: NextRunTimestampByAccountAndCommand) => void;
+  auditChange: (entry: CommandScheduleAuditEntry) => void;
 }
 
 export interface ScheduleStateStoreOptions {
@@ -121,6 +122,34 @@ export class ScheduleStateStore extends EventEmitter {
     await this.writeQueue;
   }
 
+  /**
+   * Hydrates persisted `lastExecutedAt`, `nextRunAt`, and audit metrics (e.g. from MongoDB)
+   * on server boot so timers resume exact intervals without duplicate sends.
+   */
+  hydrateAuditEntries(entries: CommandScheduleAuditEntry[]): void {
+    for (const item of entries) {
+      if (!item?.accountId || !item?.commandId) continue;
+      const clean: CommandScheduleAuditEntry = {
+        accountId: String(item.accountId),
+        commandId: String(item.commandId),
+        lastExecutedAt: typeof item.lastExecutedAt === 'number' ? item.lastExecutedAt : null,
+        nextRunAt: typeof item.nextRunAt === 'number' ? item.nextRunAt : null,
+        successCount: typeof item.successCount === 'number' ? item.successCount : 0,
+        failureCount: typeof item.failureCount === 'number' ? item.failureCount : 0,
+        buttonsConfirmedCount:
+          typeof item.buttonsConfirmedCount === 'number' ? item.buttonsConfirmedCount : 0,
+        lastStatus: typeof item.lastStatus === 'string' ? item.lastStatus : null,
+        lastReason: typeof item.lastReason === 'string' ? item.lastReason : null,
+      };
+      this.auditByKey.set(entryKey(clean.accountId, clean.commandId), clean);
+      if (clean.nextRunAt !== null) {
+        const byCmd = this._nextRunTimestampByAccountAndCommand[clean.accountId] ?? {};
+        byCmd[clean.commandId] = clean.nextRunAt;
+        this._nextRunTimestampByAccountAndCommand[clean.accountId] = byCmd;
+      }
+    }
+  }
+
   private ensureAuditEntry(accountId: string, commandId: string): CommandScheduleAuditEntry {
     const key = entryKey(accountId, commandId);
     let existing = this.auditByKey.get(key);
@@ -160,6 +189,7 @@ export class ScheduleStateStore extends EventEmitter {
     const audit = this.ensureAuditEntry(accountId, commandId);
     audit.nextRunAt = nextRunTimestamp;
     this.schedulePersist();
+    this.emit('auditChange', { ...audit });
 
     const snapshot = this.getSnapshot();
     this.emit('update', {
@@ -176,6 +206,7 @@ export class ScheduleStateStore extends EventEmitter {
     const audit = this.ensureAuditEntry(accountId, commandId);
     audit.lastExecutedAt = timestampMs;
     this.schedulePersist();
+    this.emit('auditChange', { ...audit });
   }
 
   getLastExecuted(accountId: string, commandId: string): number | null {
@@ -204,6 +235,7 @@ export class ScheduleStateStore extends EventEmitter {
       audit.nextRunAt = params.nextRunAt;
     }
     this.schedulePersist();
+    this.emit('auditChange', { ...audit });
     return { ...audit };
   }
 
@@ -212,6 +244,7 @@ export class ScheduleStateStore extends EventEmitter {
     const audit = this.ensureAuditEntry(accountId, commandId);
     audit.buttonsConfirmedCount += 1;
     this.schedulePersist();
+    this.emit('auditChange', { ...audit });
   }
 
   getAuditEntry(accountId: string, commandId: string): CommandScheduleAuditEntry | null {
@@ -228,6 +261,7 @@ export class ScheduleStateStore extends EventEmitter {
     if (existingAudit) {
       existingAudit.nextRunAt = null;
       this.schedulePersist();
+      this.emit('auditChange', { ...existingAudit });
     }
 
     const byCommand = this._nextRunTimestampByAccountAndCommand[accountId];
