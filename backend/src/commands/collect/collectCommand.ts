@@ -16,6 +16,7 @@ export class CollectCommandModule extends BaseCommandModule {
       id: this.id,
       name: this.name,
       commandText: '!collect',
+      botTarget: 'Nekotina',
       intervalSec: this.defaultIntervalSec,
       enabled: true,
       autoConfirmButton: false,

@@ -16,6 +16,7 @@ export class ClaimCommandModule extends BaseCommandModule {
       id: this.id,
       name: this.name,
       commandText: '!claim',
+      botTarget: 'Nekotina',
       intervalSec: this.defaultIntervalSec,
       enabled: false, // Disabled by default (donor-only 12h claim)
       autoConfirmButton: false,

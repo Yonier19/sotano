@@ -1,6 +1,10 @@
 import type {
   AccountCommandOverride,
   AccountProfile,
+  AdminOverviewResponse,
+  AdminReportResponse,
+  AuthMeResponse,
+  AuthSessionResponse,
   AutoRepairConfig,
   BotCommand,
   CasinoConfig,
@@ -9,21 +13,57 @@ import type {
   ExtraLifeConfig,
   GlobalSettings,
   GolemConfig,
+  LearnAndReplyResponse,
+  MinigameCategoryResponse,
+  MinigameDictionaryResponse,
+  MinigameType,
+  PendingMinigameQuestion,
+  PresetImportResponse,
+  PresetShareResponse,
   SotanoBalanceState,
   SotanoEconomyConfig,
   StateEnvelope,
+  ToggleBotResponse,
 } from './types';
 
+const AUTH_TOKEN_STORAGE_KEY = 'sotano_jwt_token';
+
+export function getStoredAuthToken(): string | null {
+  try {
+    return window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredAuthToken(token: string | null): void {
+  try {
+    if (token) {
+      window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
+    } else {
+      window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors in restricted environments
+  }
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const token = getStoredAuthToken();
+  const authHeaders: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
   const response = await fetch(url, {
     headers: {
       'Content-Type': 'application/json',
+      ...authHeaders,
       ...(init?.headers ?? {}),
     },
     ...init,
   });
 
   if (!response.ok) {
+    if (response.status === 401 && token && !url.startsWith('/api/auth/login')) {
+      setStoredAuthToken(null);
+    }
     let message = `HTTP ${response.status}`;
     try {
       const errBody = (await response.json()) as { error?: string; details?: string };
@@ -121,6 +161,12 @@ export const sotanoApi = {
       method: 'DELETE',
     }),
 
+  toggleBotMaster: (botTarget: string, enabled: boolean) =>
+    requestJson<ToggleBotResponse>('/api/commands/toggle-bot', {
+      method: 'POST',
+      body: JSON.stringify({ botTarget, enabled }),
+    }),
+
   updateGolemConfig: (config: GolemConfig) =>
     requestJson('/api/config/golem', {
       method: 'PUT',
@@ -201,4 +247,87 @@ export const sotanoApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  // --- Auth (JWT) ---
+  getAuthMe: () => requestJson<AuthMeResponse>('/api/auth/me'),
+  register: (payload: { username: string; password: string; email?: string }) =>
+    requestJson<AuthSessionResponse>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  login: (payload: { username: string; password: string }) =>
+    requestJson<AuthSessionResponse>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  logout: () =>
+    requestJson<{ ok: boolean }>('/api/auth/logout', {
+      method: 'POST',
+      body: '{}',
+    }),
+
+  // --- Presets by Base62 Short Code ---
+  sharePreset: (name?: string) =>
+    requestJson<PresetShareResponse>('/api/presets/share', {
+      method: 'POST',
+      body: JSON.stringify(name ? { name } : {}),
+    }),
+  importPreset: (code: string) =>
+    requestJson<PresetImportResponse>('/api/presets/import', {
+      method: 'POST',
+      body: JSON.stringify({ code: code.trim() }),
+    }),
+
+  // --- Editable Minigames / Trivia DB (`minigames-db.json`) & Live Learning ---
+  getMinigameDictionary: () =>
+    requestJson<MinigameDictionaryResponse>('/api/minigames/dictionary'),
+  upsertMinigameDictionaryEntry: (payload: {
+    type: MinigameType;
+    question: string;
+    answer: string;
+    previousQuestion?: string;
+  }) =>
+    requestJson<MinigameDictionaryResponse>('/api/minigames/dictionary', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteMinigameDictionaryEntry: (payload: { type: MinigameType; question: string }) =>
+    requestJson<MinigameDictionaryResponse>('/api/minigames/dictionary', {
+      method: 'DELETE',
+      body: JSON.stringify(payload),
+    }),
+  getMinigameCategory: (category: MinigameType) =>
+    requestJson<MinigameCategoryResponse>(`/api/minigames/${encodeURIComponent(category)}`),
+  upsertMinigameCategoryEntry: (
+    category: MinigameType,
+    payload: { question: string; answer: string; previousQuestion?: string },
+  ) =>
+    requestJson<MinigameCategoryResponse>(`/api/minigames/${encodeURIComponent(category)}`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteMinigameCategoryEntry: (category: MinigameType, question: string) =>
+    requestJson<MinigameCategoryResponse>(`/api/minigames/${encodeURIComponent(category)}`, {
+      method: 'DELETE',
+      body: JSON.stringify({ question }),
+    }),
+  getPendingMinigameQuestions: () =>
+    requestJson<{ pending: PendingMinigameQuestion[] }>('/api/minigames/pending'),
+  learnAndReplyMinigame: (payload: {
+    id?: string;
+    category: MinigameType;
+    questionText: string;
+    answer: string;
+    accountId: string;
+    channelId?: string;
+    messageId?: string;
+  }) =>
+    requestJson<LearnAndReplyResponse>('/api/minigames/learn-and-reply', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // --- Admin Monitoring & Documentation ---
+  getAdminOverview: () => requestJson<AdminOverviewResponse>('/api/admin/overview'),
+  getAdminReport: () => requestJson<AdminReportResponse>('/api/admin/report'),
 };

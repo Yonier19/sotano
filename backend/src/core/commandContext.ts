@@ -12,6 +12,7 @@ import type {
 } from '../data/models.js';
 import type { ScheduleStateStore } from '../data/scheduleStateStore.js';
 import type { DiagnosticEngine } from '../diagnostic/diagnosticEngine.js';
+import type { MinigameAutoResponder } from '../commands/minigames/minigameCommand.js';
 import type { BotMessage, InteractionHelper } from './interactionHelper.js';
 import type { AutoRepairManager, MissionManager } from './managers.js';
 
@@ -76,6 +77,7 @@ export interface CommandContext extends CommandLifecycleContext {
   diagnosticEngine?: DiagnosticEngine;
   casinoStatsStore?: CasinoSessionStatsStore;
   sotanoBalanceStore?: SotanoBalanceStore;
+  minigameResponder?: MinigameAutoResponder;
   readonly isDryRun: boolean;
 
   sendMessage(content: string, channelId?: string): Promise<BotMessage | null>;
@@ -158,6 +160,7 @@ export interface CreateCommandContextOptions {
   diagnosticEngine?: DiagnosticEngine;
   casinoStatsStore?: CasinoSessionStatsStore;
   sotanoBalanceStore?: SotanoBalanceStore;
+  minigameResponder?: MinigameAutoResponder;
   sendMessage: (content: string, channelId: string) => Promise<BotMessage | null>;
   waitForNekotinaResponse: (options?: WaitForResponseOptions) => Promise<BotMessage | null>;
   subscribeToMessageEvents?: MessageEventSubscriber;
@@ -251,6 +254,7 @@ export function createCommandContext(options: CreateCommandContextOptions): Comm
     diagnosticEngine: options.diagnosticEngine,
     casinoStatsStore: options.casinoStatsStore,
     sotanoBalanceStore: options.sotanoBalanceStore,
+    minigameResponder: options.minigameResponder,
     sendMessage,
     waitForNekotinaResponse,
     sendAndWait,

@@ -330,6 +330,7 @@ export class BlackjackCommandModule extends BaseCommandModule {
       id: this.id,
       name: this.name,
       commandText: '*blackjack',
+      botTarget: 'Sotano',
       intervalSec: this.defaultIntervalSec,
       enabled: false,
       autoConfirmButton: true,

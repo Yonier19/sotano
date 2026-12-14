@@ -61,6 +61,7 @@ export class MissionsCommandModule extends BaseCommandModule {
       id: this.id,
       name: this.name,
       commandText: '!misiones',
+      botTarget: 'Nekotina',
       intervalSec: this.defaultIntervalSec,
       enabled: true,
       autoConfirmButton: true,

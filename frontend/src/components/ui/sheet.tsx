@@ -14,17 +14,17 @@ export function SheetContent({
 }: React.ComponentPropsWithoutRef<typeof SheetPrimitive.Content>) {
   return (
     <SheetPrimitive.Portal>
-      <SheetPrimitive.Overlay className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm animate-fade-in" />
+      <SheetPrimitive.Overlay className="fixed inset-0 z-50 bg-[#090612]/80 backdrop-blur-sm animate-fade-in" />
       <SheetPrimitive.Content
         className={cn(
-          'fixed inset-y-0 right-0 z-50 flex h-full w-full max-w-md flex-col border-l border-white/10 bg-[#111114] shadow-2xl animate-slide-in-right focus:outline-none',
+          'fixed inset-y-0 right-0 z-50 flex h-full w-full max-w-md flex-col border-l border-white/15 bg-[#1A162B] shadow-2xl animate-slide-in-right focus:outline-none',
           className,
         )}
         {...props}
       >
         {children}
         <SheetPrimitive.Close
-          className="absolute right-4 top-4 rounded-md p-1.5 text-zinc-400 transition hover:bg-white/5 hover:text-zinc-100"
+          className="absolute right-4 top-4 rounded-md p-1.5 text-[#A699C9] transition hover:bg-white/10 hover:text-[#F4F0FF]"
           aria-label="Cerrar panel"
         >
           <X className="h-4 w-4" />
@@ -49,7 +49,7 @@ export function SheetTitle({
 }: React.ComponentPropsWithoutRef<typeof SheetPrimitive.Title>) {
   return (
     <SheetPrimitive.Title
-      className={cn('text-sm font-semibold tracking-tight text-zinc-100', className)}
+      className={cn('text-sm font-semibold tracking-tight text-[#F4F0FF]', className)}
       {...props}
     />
   );
@@ -60,7 +60,7 @@ export function SheetDescription({
   ...props
 }: React.ComponentPropsWithoutRef<typeof SheetPrimitive.Description>) {
   return (
-    <SheetPrimitive.Description className={cn('text-xs text-zinc-400', className)} {...props} />
+    <SheetPrimitive.Description className={cn('text-xs text-[#A699C9]', className)} {...props} />
   );
 }
 

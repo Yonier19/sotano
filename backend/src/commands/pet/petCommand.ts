@@ -194,6 +194,7 @@ export class PetCommandModule extends BaseCommandModule {
       id: this.id,
       name: this.name,
       commandText: '!pet',
+      botTarget: 'Nekotina',
       intervalSec: this.defaultIntervalSec,
       enabled: true,
       autoConfirmButton: true,

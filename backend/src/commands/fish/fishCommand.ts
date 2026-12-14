@@ -16,6 +16,7 @@ export class FishCommandModule extends BaseCommandModule {
       id: this.id,
       name: this.name,
       commandText: '!fish 10',
+      botTarget: 'Nekotina',
       intervalSec: this.defaultIntervalSec,
       enabled: true,
       autoConfirmButton: false,

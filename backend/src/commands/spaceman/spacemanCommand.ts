@@ -172,6 +172,7 @@ export class SpacemanCommandModule extends BaseCommandModule {
       id: this.id,
       name: this.name,
       commandText: '*spaceman',
+      botTarget: 'Sotano',
       intervalSec: this.defaultIntervalSec,
       enabled: false,
       autoConfirmButton: true,

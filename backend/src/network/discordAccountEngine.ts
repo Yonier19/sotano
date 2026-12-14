@@ -1,4 +1,5 @@
 import WebSocket from 'ws';
+import { MinigameAutoResponder } from '../commands/minigames/minigameCommand.js';
 import {
   createCommandContext,
   createCommandLogger,
@@ -18,7 +19,12 @@ import type { CasinoSessionStatsStore } from '../data/casinoStatsStore.js';
 import type { LiveLogStore } from '../data/liveLogStore.js';
 import type { LocalRepository } from '../data/localRepository.js';
 import type { SotanoBalanceStore } from '../data/sotanoBalanceStore.js';
-import type { AccountProfile, BotCommand } from '../data/models.js';
+import {
+  inferBotTarget,
+  normalizeBotTarget,
+  type AccountProfile,
+  type BotCommand,
+} from '../data/models.js';
 import type { ScheduleStateStore } from '../data/scheduleStateStore.js';
 import type { DiagnosticEngine } from '../diagnostic/diagnosticEngine.js';
 import type { HybridAutoRepairManager } from './autoRepairManager.js';
@@ -61,6 +67,7 @@ export interface DiscordAccountEngineDeps {
   diagnosticEngine: DiagnosticEngine;
   casinoStatsStore?: CasinoSessionStatsStore;
   sotanoBalanceStore?: SotanoBalanceStore;
+  minigameResponder?: MinigameAutoResponder;
   fetchFn?: FetchLike;
   gatewayUrl?: string;
   typingDelayMsRange?: [number, number];
@@ -115,6 +122,7 @@ export class DiscordAccountEngine {
   private readonly typingDelayMsRange: [number, number];
   private readonly responseTimeoutMs: number;
   private readonly commandExecutionTimeoutMs: number;
+  private readonly minigameResponder: MinigameAutoResponder;
 
   private running = false;
   private connectionState: ConnectionState = 'IDLE';
@@ -128,6 +136,7 @@ export class DiscordAccountEngine {
   private actionQueue: Promise<void> = Promise.resolve();
   private readonly commandTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly scheduledIntervalSecByCommand = new Map<string, number>();
+  private readonly inFlightCommands = new Set<string>();
   private readonly pendingWaiters: PendingWaiter[] = [];
   private readonly messageEventListeners = new Set<(event: LiveMessageEvent) => void>();
   private readonly channelGuildCache = new Map<string, string>();
@@ -152,6 +161,7 @@ export class DiscordAccountEngine {
     this.typingDelayMsRange = deps.typingDelayMsRange ?? [450, 1250];
     this.responseTimeoutMs = deps.responseTimeoutMs ?? 12_000;
     this.commandExecutionTimeoutMs = deps.commandExecutionTimeoutMs ?? 28_000;
+    this.minigameResponder = deps.minigameResponder ?? new MinigameAutoResponder();
   }
 
   private getAccountProfile(): AccountProfile | null {
@@ -237,12 +247,21 @@ export class DiscordAccountEngine {
     this.getLogger().info(`Motor detenido para cuenta ${this.accountId}.`);
   }
 
-  private clearAllTimers(): void {
+  getActiveTimerCount(): number {
+    return this.commandTimers.size;
+  }
+
+  private clearCommandTimers(): void {
     for (const timer of this.commandTimers.values()) {
       clearTimeout(timer);
     }
     this.commandTimers.clear();
+  }
+
+  private clearAllTimers(): void {
+    this.clearCommandTimers();
     this.scheduledIntervalSecByCommand.clear();
+    this.inFlightCommands.clear();
 
     if (this.golemTimer) {
       clearInterval(this.golemTimer);
@@ -480,6 +499,7 @@ export class DiscordAccountEngine {
 
   async handleDispatchEvent(eventName: string, data: Record<string, unknown>): Promise<void> {
     if (eventName === 'READY') {
+      const wasReconnect = this.reconnectAttempts > 0;
       this.connectionState = 'CONNECTED';
       this.reconnectAttempts = 0;
       const sessionId = typeof data.session_id === 'string' ? data.session_id : '';
@@ -487,6 +507,9 @@ export class DiscordAccountEngine {
         this.deps.interactionHelper.setSessionId(this.accountId, sessionId);
       }
       this.getLogger('gateway').success('Gateway READY recibido y session_id capturado.');
+      if (wasReconnect && this.running) {
+        this.resyncSchedules();
+      }
       return;
     }
 
@@ -588,6 +611,7 @@ export class DiscordAccountEngine {
       id: 'event-listener',
       name: 'Event Listener',
       commandText: '!event',
+      botTarget: 'Nekotina',
       intervalSec: 60,
       enabled: true,
       autoConfirmButton: false,
@@ -613,9 +637,10 @@ export class DiscordAccountEngine {
       return;
     }
 
-    // 2. Check ExtraLife loss on both MESSAGE_CREATE and MESSAGE_UPDATE (edited embeds)
+    // 2. Check ExtraLife loss and SótanoBotAPP minigames on both MESSAGE_CREATE and MESSAGE_UPDATE
     await this.enqueue(async () => {
       await this.deps.extraLifeManager.handleMessageEvent(eventType, message, ctx);
+      await this.minigameResponder.handleMessageEvent(eventType, message, ctx);
     });
   }
 
@@ -733,6 +758,8 @@ export class DiscordAccountEngine {
     const profile = this.getAccountProfile();
     if (!profile || !profile.enabled || profile.pausedByCaptcha) return;
 
+    this.clearCommandTimers();
+    const now = Date.now();
     const commands = this.getEffectiveCommands(profile);
     let staggerSec = 2;
 
@@ -744,16 +771,31 @@ export class DiscordAccountEngine {
 
       const effectiveIntervalSec = this.resolveEffectiveIntervalSec(profile, command);
       this.scheduledIntervalSecByCommand.set(command.id, effectiveIntervalSec);
-      this.scheduleCommandExecution(command.id, staggerSec, resolved.commandText);
-      staggerSec += 3;
+
+      const lastExecutedAt = this.deps.scheduleStateStore.getLastExecuted(this.accountId, command.id);
+      const existingNextRunAt = this.deps.scheduleStateStore.getNextRun(this.accountId, command.id);
+      const minDueFromLast =
+        lastExecutedAt !== null ? lastExecutedAt + Math.round(effectiveIntervalSec * 1000) : null;
+      const targetDueAt = Math.max(
+        minDueFromLast ?? 0,
+        existingNextRunAt !== null && existingNextRunAt > now ? existingNextRunAt : 0,
+      );
+
+      if (targetDueAt > now) {
+        this.scheduleCommandAtTimestamp(command.id, targetDueAt, resolved.commandText);
+      } else {
+        this.scheduleCommandExecution(command.id, staggerSec, resolved.commandText);
+        staggerSec += 3;
+      }
     }
   }
 
   /**
-   * Immediately recalculates timers & ScheduleStateStore timestamps when global commands
-   * or per-account overrides are updated from the web API.
+   * Immediately recalculates timers & ScheduleStateStore timestamps (`nextRunAt`) when global commands,
+   * master bot switches, presets, or per-account overrides are updated from the web API.
+   * Always clears all previous command timers for this account first to guarantee zero parallel loops.
    */
-  resyncSchedules(): void {
+  resyncSchedules(options?: { forceBotTarget?: string; forceAll?: boolean }): void {
     if (!this.running) return;
     const profile = this.getAccountProfile();
     if (!profile || !profile.enabled || profile.pausedByCaptcha) {
@@ -762,6 +804,16 @@ export class DiscordAccountEngine {
       return;
     }
 
+    const previousIntervals = new Map(this.scheduledIntervalSecByCommand);
+    const hadTimerBefore = new Set(this.commandTimers.keys());
+    this.clearCommandTimers();
+
+    const forcedTarget = options?.forceBotTarget
+      ? normalizeBotTarget(options.forceBotTarget).toLowerCase()
+      : null;
+    const forceAll = options?.forceAll === true;
+
+    const now = Date.now();
     const commands = this.getEffectiveCommands(profile);
     const activeNonChainedIds = new Set<string>();
 
@@ -773,53 +825,108 @@ export class DiscordAccountEngine {
 
       activeNonChainedIds.add(command.id);
       const effectiveIntervalSec = this.resolveEffectiveIntervalSec(profile, command);
-      const previousIntervalSec = this.scheduledIntervalSecByCommand.get(command.id);
-      const hasTimer = this.commandTimers.has(command.id);
+      const previousIntervalSec = previousIntervals.get(command.id);
+      const hadTimer = hadTimerBefore.has(command.id);
+      const matchesForcedBot =
+        forceAll ||
+        (forcedTarget !== null && inferBotTarget(command).toLowerCase() === forcedTarget);
 
-      if (!hasTimer || previousIntervalSec !== effectiveIntervalSec) {
-        this.scheduledIntervalSecByCommand.set(command.id, effectiveIntervalSec);
-        this.scheduleCommandExecution(command.id, effectiveIntervalSec, resolved.commandText);
+      this.scheduledIntervalSecByCommand.set(command.id, effectiveIntervalSec);
+
+      const lastExecutedAt = this.deps.scheduleStateStore.getLastExecuted(this.accountId, command.id);
+      const existingNextRunAt = this.deps.scheduleStateStore.getNextRun(this.accountId, command.id);
+      const minDueFromLast =
+        lastExecutedAt !== null ? lastExecutedAt + Math.round(effectiveIntervalSec * 1000) : null;
+
+      if (!hadTimer || previousIntervalSec !== effectiveIntervalSec || matchesForcedBot) {
+        const freshTarget =
+          minDueFromLast !== null && minDueFromLast > now
+            ? minDueFromLast
+            : now + Math.round(effectiveIntervalSec * 1000);
+        this.scheduleCommandAtTimestamp(command.id, freshTarget, resolved.commandText);
+      } else {
+        const preservedTarget = Math.max(
+          existingNextRunAt ?? now + Math.round(effectiveIntervalSec * 1000),
+          minDueFromLast ?? 0,
+        );
+        this.scheduleCommandAtTimestamp(command.id, preservedTarget, resolved.commandText, false);
       }
     }
 
-    // Cancel timers for commands that were disabled or removed
-    for (const [commandId, timer] of Array.from(this.commandTimers.entries())) {
+    // Clear state & intervals for commands that were disabled or removed
+    for (const commandId of Array.from(previousIntervals.keys())) {
       if (!activeNonChainedIds.has(commandId)) {
-        clearTimeout(timer);
-        this.commandTimers.delete(commandId);
         this.scheduledIntervalSecByCommand.delete(commandId);
+        this.deps.scheduleStateStore.clearNextRun(this.accountId, commandId);
+      }
+    }
+    const currentSnapshot = this.deps.scheduleStateStore.getSnapshot()[this.accountId] ?? {};
+    for (const commandId of Object.keys(currentSnapshot)) {
+      if (!activeNonChainedIds.has(commandId)) {
         this.deps.scheduleStateStore.clearNextRun(this.accountId, commandId);
       }
     }
   }
 
-  scheduleCommandExecution(commandId: string, delaySec: number, commandLabel?: string): void {
+  recalculateDueTimesForBot(botTarget: string): void {
+    this.resyncSchedules({ forceBotTarget: botTarget });
+  }
+
+  private scheduleCommandAtTimestamp(
+    commandId: string,
+    nextRunTimestamp: number,
+    commandLabel?: string,
+    emitLog = true,
+  ): void {
     if (!this.running) return;
     const existing = this.commandTimers.get(commandId);
     if (existing) {
       clearTimeout(existing);
     }
 
-    const safeDelaySec = Math.max(0, delaySec);
-    const safeDelayMs = Math.round(safeDelaySec * 1000);
-    const nextRunTimestamp = Date.now() + safeDelayMs;
+    const now = Date.now();
+    const safeDelayMs = Math.max(0, Math.round(nextRunTimestamp - now));
+    const safeDelaySec = Math.round((safeDelayMs / 1000) * 100) / 100;
     this.deps.scheduleStateStore.setNextRun(this.accountId, commandId, nextRunTimestamp);
 
-    this.getLogger('scheduler').info(
-      `Reprogramado ${commandLabel ?? commandId} en ${safeDelaySec}s`,
-    );
+    if (emitLog) {
+      this.getLogger('scheduler').info(
+        `Reprogramado ${commandLabel ?? commandId} en ${Math.round(safeDelaySec)}s`,
+      );
+    }
 
     const timer = setTimeout(() => {
       this.commandTimers.delete(commandId);
-      void this.enqueue(() => this.runCommandById(commandId));
+      void this.enqueue(() => this.runCommandById(commandId, { fromScheduler: true }));
     }, safeDelayMs);
 
     this.commandTimers.set(commandId, timer);
   }
 
+  scheduleCommandExecution(commandId: string, delaySec: number, commandLabel?: string): void {
+    if (!this.running) return;
+    const safeDelaySec = Math.max(0, delaySec);
+    const nextRunTimestamp = Date.now() + Math.round(safeDelaySec * 1000);
+    this.scheduleCommandAtTimestamp(commandId, nextRunTimestamp, commandLabel, true);
+  }
+
   private buildCommandContext(profile: AccountProfile, command: BotCommand) {
-    const scopedInteractionHelper = this.deps.interactionHelper.forAccount(this.accountId, () =>
-      this.deps.repository.getAccountToken(this.accountId),
+    const subscribeMessageEvents = (handler: (event: LiveMessageEvent) => void) => {
+      this.messageEventListeners.add(handler);
+      return () => {
+        this.messageEventListeners.delete(handler);
+      };
+    };
+
+    const scopedInteractionHelper = this.deps.interactionHelper.forAccount(
+      this.accountId,
+      () => this.deps.repository.getAccountToken(this.accountId),
+      {
+        subscribeMessageEvents,
+        onButtonConfirmed: () => {
+          this.deps.scheduleStateStore.incrementButtonsConfirmed(this.accountId, command.id);
+        },
+      },
     );
 
     return createCommandContext({
@@ -831,25 +938,30 @@ export class DiscordAccountEngine {
       diagnosticEngine: this.deps.diagnosticEngine,
       casinoStatsStore: this.deps.casinoStatsStore,
       sotanoBalanceStore: this.deps.sotanoBalanceStore,
+      minigameResponder: this.minigameResponder,
       interactionHelper: scopedInteractionHelper,
       autoRepairManager: this.deps.autoRepairManager,
       missionManager: this.deps.missionManager,
       sendMessage: (content, channelId) => this.sendMessage(content, channelId),
       waitForNekotinaResponse: (opts) => this.waitForNekotinaResponse(opts),
-      subscribeToMessageEvents: (handler) => {
-        this.messageEventListeners.add(handler);
-        return () => {
-          this.messageEventListeners.delete(handler);
-        };
-      },
+      subscribeToMessageEvents: subscribeMessageEvents,
       onScheduleChain: (_accountId, targetCommandId, delaySec) => {
         this.scheduleCommandExecution(targetCommandId, delaySec);
       },
     });
   }
 
-  async runCommandById(commandId: string): Promise<void> {
+  async runCommandById(
+    commandId: string,
+    options: { fromScheduler?: boolean } = {},
+  ): Promise<void> {
     if (!this.running) return;
+    if (this.inFlightCommands.has(commandId)) {
+      this.getLogger('scheduler').warn(
+        `Candado anti-duplicados: "${commandId}" ya está en ejecución; envío omitido.`,
+      );
+      return;
+    }
 
     const profile = this.getAccountProfile();
     if (!profile || !profile.enabled || profile.pausedByCaptcha) {
@@ -862,12 +974,40 @@ export class DiscordAccountEngine {
     const resolved = resolveAccountCommand(profile, command);
     if (!resolved.enabled) return;
 
+    const effectiveIntervalSec = this.resolveEffectiveIntervalSec(profile, command);
+    const now = Date.now();
+    const lastExecutedAt = this.deps.scheduleStateStore.getLastExecuted(this.accountId, command.id);
+    const scheduledNextRunAt = this.deps.scheduleStateStore.getNextRun(this.accountId, command.id);
+
+    // Strict anti-duplicate & interval guard
+    if (!command.chainAfterId) {
+      const minNextByInterval =
+        lastExecutedAt !== null ? lastExecutedAt + Math.round(effectiveIntervalSec * 1000) : null;
+      const strictDueAt = Math.max(
+        options.fromScheduler || lastExecutedAt !== null ? (scheduledNextRunAt ?? 0) : 0,
+        minNextByInterval ?? 0,
+      );
+
+      if (strictDueAt > now) {
+        const missingSec = Math.ceil((strictDueAt - now) / 1000);
+        this.getLogger('scheduler').warn(
+          `Candado anti-duplicados bloqueó "${resolved.commandText}" (faltan ${missingSec}s para nextRunAt); reprogramado exactamente.`,
+        );
+        this.scheduleCommandAtTimestamp(command.id, strictDueAt, resolved.commandText, false);
+        return;
+      }
+    }
+
+    this.inFlightCommands.add(commandId);
     const module = this.deps.commandRegistry.resolve(resolved.command);
     const context = this.buildCommandContext(profile, command);
-    const effectiveIntervalSec = this.resolveEffectiveIntervalSec(profile, command);
 
     let executionTimer: ReturnType<typeof setTimeout> | null = null;
     try {
+      const executedAt = Date.now();
+      const elapsedSec =
+        lastExecutedAt !== null ? Math.max(0, Math.round((executedAt - lastExecutedAt) / 1000)) : 0;
+
       const result = await Promise.race([
         module.execute(context),
         new Promise<never>((_resolve, reject) => {
@@ -881,10 +1021,22 @@ export class DiscordAccountEngine {
         }),
       ]);
 
-      // Re-schedule standalone commands strictly using effectiveIntervalSec (unless real bot cooldown, dynamic buff delay, or paused retry)
+      const completedAt = Date.now();
+      const isSuccess = result.status === 'ok' || result.status === 'cooldown';
+
+      // Re-schedule standalone commands strictly using max(effectiveIntervalSec, cooldown)
       if (!command.chainAfterId && this.running) {
         if (result.metadata?.pauseSchedule === true) {
           this.deps.scheduleStateStore.clearNextRun(this.accountId, command.id);
+          this.deps.scheduleStateStore.recordExecutionOutcome({
+            accountId: this.accountId,
+            commandId: command.id,
+            executedAt: completedAt,
+            success: isSuccess,
+            status: result.status,
+            reason: result.message ?? 'pausado',
+            nextRunAt: null,
+          });
           this.getLogger('scheduler').warn(
             `Reintento automático pausado para ${resolved.commandText} (${result.message ?? 'acción requerida'}).`,
           );
@@ -895,28 +1047,68 @@ export class DiscordAccountEngine {
           const freshIntervalSec = this.resolveEffectiveIntervalSec(freshProfile, freshCommand);
           const nextDelaySec =
             result.status === 'cooldown' && result.cooldownRemainingSec !== undefined
-              ? result.cooldownRemainingSec
+              ? Math.max(freshIntervalSec, result.cooldownRemainingSec)
               : result.nextDelaySec !== undefined && result.nextDelaySec > 0
                 ? result.nextDelaySec
                 : freshIntervalSec;
 
+          const nextRunAt = completedAt + Math.round(nextDelaySec * 1000);
+          const reasonMsg = `Ejecutado tras ${elapsedSec}s | Próximo en ${nextDelaySec}s`;
+
+          this.deps.scheduleStateStore.recordExecutionOutcome({
+            accountId: this.accountId,
+            commandId: command.id,
+            executedAt: completedAt,
+            success: isSuccess,
+            status: result.status,
+            reason: reasonMsg,
+            nextRunAt,
+          });
+
+          this.getLogger('scheduler').info(`${resolved.commandText}: ${reasonMsg}`);
+
           this.scheduledIntervalSecByCommand.set(command.id, freshIntervalSec);
-          this.scheduleCommandExecution(command.id, nextDelaySec, resolved.commandText);
+          this.scheduleCommandAtTimestamp(command.id, nextRunAt, resolved.commandText, true);
         }
+      } else {
+        this.deps.scheduleStateStore.recordExecutionOutcome({
+          accountId: this.accountId,
+          commandId: command.id,
+          executedAt: completedAt,
+          success: isSuccess,
+          status: result.status,
+          reason: `Ejecutado tras ${elapsedSec}s`,
+        });
       }
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
+      const failedAt = Date.now();
       context.logger.error(`Error ejecutando "${command.id}": ${detail}`);
       this.deps.diagnosticEngine.recordError('commandExecution', `Failed ${command.id}`, detail, {
         accountId: this.accountId,
         commandId: command.id,
       });
 
-      if (!command.chainAfterId && this.running) {
+      const nextRunAt = !command.chainAfterId && this.running
+        ? failedAt + Math.round(effectiveIntervalSec * 1000)
+        : null;
+
+      this.deps.scheduleStateStore.recordExecutionOutcome({
+        accountId: this.accountId,
+        commandId: command.id,
+        executedAt: failedAt,
+        success: false,
+        status: 'error',
+        reason: detail,
+        nextRunAt,
+      });
+
+      if (nextRunAt !== null) {
         this.scheduledIntervalSecByCommand.set(command.id, effectiveIntervalSec);
-        this.scheduleCommandExecution(command.id, effectiveIntervalSec, resolved.commandText);
+        this.scheduleCommandAtTimestamp(command.id, nextRunAt, resolved.commandText, true);
       }
     } finally {
+      this.inFlightCommands.delete(commandId);
       if (executionTimer) {
         clearTimeout(executionTimer);
       }
@@ -1014,6 +1206,7 @@ export class DiscordAccountEngine {
         id: 'golem-check',
         name: 'Golem Check',
         commandText: golemConfig.mineGolemCommand,
+        botTarget: 'Nekotina',
         intervalSec: golemConfig.checkIntervalMin * 60,
         enabled: true,
         autoConfirmButton: true,

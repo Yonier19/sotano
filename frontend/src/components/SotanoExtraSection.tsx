@@ -157,11 +157,11 @@ export function SotanoExtraSection({
         </CardHeader>
         <CardContent className="grid gap-4 md:grid-cols-2">
           {/* *shop */}
-          <div className="flex flex-col justify-between gap-3 rounded-xl border border-white/10 bg-[#18181B] p-4">
+          <div className="flex flex-col justify-between gap-3 rounded-xl border border-white/10 bg-[#120E21] p-4">
             <div className="flex items-start justify-between gap-2">
               <div>
                 <h4 className="text-xs font-semibold text-zinc-100">Tienda: Ver artículos</h4>
-                <code className="mt-1 inline-block rounded bg-[#09090B] px-1.5 py-0.5 font-mono text-[11px] text-emerald-300">
+                <code className="mt-1 inline-block rounded bg-[#0F0C1B] px-1.5 py-0.5 font-mono text-[11px] text-emerald-300">
                   *shop
                 </code>
               </div>
@@ -180,11 +180,11 @@ export function SotanoExtraSection({
           </div>
 
           {/* *buy <nombre> */}
-          <div className="flex flex-col justify-between gap-3 rounded-xl border border-white/10 bg-[#18181B] p-4">
+          <div className="flex flex-col justify-between gap-3 rounded-xl border border-white/10 bg-[#120E21] p-4">
             <div className="flex items-start justify-between gap-2">
               <div>
                 <h4 className="text-xs font-semibold text-zinc-100">Tienda: Comprar producto</h4>
-                <code className="mt-1 inline-block rounded bg-[#09090B] px-1.5 py-0.5 font-mono text-[11px] text-emerald-300">
+                <code className="mt-1 inline-block rounded bg-[#0F0C1B] px-1.5 py-0.5 font-mono text-[11px] text-emerald-300">
                   *buy {buyProductName.trim() || '<nombre>'}
                 </code>
               </div>
@@ -230,11 +230,11 @@ export function SotanoExtraSection({
         </CardHeader>
         <CardContent className="grid gap-4 md:grid-cols-2">
           {/* *juego solo <nombre> */}
-          <div className="flex flex-col justify-between gap-3 rounded-xl border border-white/10 bg-[#18181B] p-4">
+          <div className="flex flex-col justify-between gap-3 rounded-xl border border-white/10 bg-[#120E21] p-4">
             <div className="flex items-start justify-between gap-2">
               <div>
                 <h4 className="text-xs font-semibold text-zinc-100">Activar solo 1 juego</h4>
-                <code className="mt-1 inline-block rounded bg-[#09090B] px-1.5 py-0.5 font-mono text-[11px] text-amber-300">
+                <code className="mt-1 inline-block rounded bg-[#0F0C1B] px-1.5 py-0.5 font-mono text-[11px] text-amber-300">
                   *juego solo {soloGame}
                 </code>
               </div>
@@ -269,11 +269,11 @@ export function SotanoExtraSection({
           </div>
 
           {/* *juego <nombre|todos> <on|off> */}
-          <div className="flex flex-col justify-between gap-3 rounded-xl border border-white/10 bg-[#18181B] p-4">
+          <div className="flex flex-col justify-between gap-3 rounded-xl border border-white/10 bg-[#120E21] p-4">
             <div className="flex items-start justify-between gap-2">
               <div>
                 <h4 className="text-xs font-semibold text-zinc-100">Activar / Desactivar juegos</h4>
-                <code className="mt-1 inline-block rounded bg-[#09090B] px-1.5 py-0.5 font-mono text-[11px] text-amber-300">
+                <code className="mt-1 inline-block rounded bg-[#0F0C1B] px-1.5 py-0.5 font-mono text-[11px] text-amber-300">
                   *juego {toggleGame} {toggleState}
                 </code>
               </div>
@@ -339,7 +339,7 @@ export function SotanoExtraSection({
         </CardHeader>
         <CardContent className="grid gap-4 md:grid-cols-2">
           {/* *carrera [min] [max] */}
-          <div className="flex flex-col justify-between gap-3 rounded-xl border border-white/10 bg-[#18181B] p-4">
+          <div className="flex flex-col justify-between gap-3 rounded-xl border border-white/10 bg-[#120E21] p-4">
             <div className="flex items-start justify-between gap-2">
               <div>
                 <div className="flex items-center gap-1.5">
@@ -348,7 +348,7 @@ export function SotanoExtraSection({
                     Carrera con apuestas (x5)
                   </h4>
                 </div>
-                <code className="mt-1 inline-block rounded bg-[#09090B] px-1.5 py-0.5 font-mono text-[11px] text-indigo-300">
+                <code className="mt-1 inline-block rounded bg-[#0F0C1B] px-1.5 py-0.5 font-mono text-[11px] text-indigo-300">
                   {buildCarreraOverride()}
                 </code>
               </div>
@@ -392,7 +392,7 @@ export function SotanoExtraSection({
           </div>
 
           {/* *carrerapremio <premio> */}
-          <div className="flex flex-col justify-between gap-3 rounded-xl border border-white/10 bg-[#18181B] p-4">
+          <div className="flex flex-col justify-between gap-3 rounded-xl border border-white/10 bg-[#120E21] p-4">
             <div className="flex items-start justify-between gap-2">
               <div>
                 <div className="flex items-center gap-1.5">
@@ -404,7 +404,7 @@ export function SotanoExtraSection({
                     Admin
                   </Badge>
                 </div>
-                <code className="mt-1 inline-block rounded bg-[#09090B] px-1.5 py-0.5 font-mono text-[11px] text-indigo-300">
+                <code className="mt-1 inline-block rounded bg-[#0F0C1B] px-1.5 py-0.5 font-mono text-[11px] text-indigo-300">
                   *carrerapremio {carreraPremio.trim() || '<premio>'}
                 </code>
               </div>
@@ -440,7 +440,7 @@ export function SotanoExtraSection({
           </div>
 
           {/* *puertas */}
-          <div className="flex flex-col justify-between gap-3 rounded-xl border border-white/10 bg-[#18181B] p-4">
+          <div className="flex flex-col justify-between gap-3 rounded-xl border border-white/10 bg-[#120E21] p-4">
             <div className="flex items-start justify-between gap-2">
               <div>
                 <div className="flex items-center gap-1.5">
@@ -449,7 +449,7 @@ export function SotanoExtraSection({
                     Las 20 Puertas Misteriosas
                   </h4>
                 </div>
-                <code className="mt-1 inline-block rounded bg-[#09090B] px-1.5 py-0.5 font-mono text-[11px] text-indigo-300">
+                <code className="mt-1 inline-block rounded bg-[#0F0C1B] px-1.5 py-0.5 font-mono text-[11px] text-indigo-300">
                   *puertas
                 </code>
               </div>
@@ -472,7 +472,7 @@ export function SotanoExtraSection({
           </div>
 
           {/* *supervivencia <premio> */}
-          <div className="flex flex-col justify-between gap-3 rounded-xl border border-white/10 bg-[#18181B] p-4">
+          <div className="flex flex-col justify-between gap-3 rounded-xl border border-white/10 bg-[#120E21] p-4">
             <div className="flex items-start justify-between gap-2">
               <div>
                 <div className="flex items-center gap-1.5">
@@ -481,7 +481,7 @@ export function SotanoExtraSection({
                     Torneo: Puertas Eliminatorias
                   </h4>
                 </div>
-                <code className="mt-1 inline-block rounded bg-[#09090B] px-1.5 py-0.5 font-mono text-[11px] text-indigo-300">
+                <code className="mt-1 inline-block rounded bg-[#0F0C1B] px-1.5 py-0.5 font-mono text-[11px] text-indigo-300">
                   *supervivencia {supervivenciaPremio.trim() || '<premio>'}
                 </code>
               </div>

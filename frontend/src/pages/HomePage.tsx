@@ -297,7 +297,7 @@ export function HomePage({
             <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-400">
               Balance Casino
             </span>
-            <Dices className="h-4 w-4 text-indigo-400" />
+            <Dices className="h-4 w-4 text-[#FF477E]" />
           </div>
           <p
             className={cn(
@@ -352,7 +352,7 @@ export function HomePage({
         <CardHeader className="flex-row flex-wrap items-center justify-between gap-3 pb-3">
           <div className="space-y-0.5">
             <CardTitle className="flex items-center gap-2">
-              <TrendingUp className="h-4 w-4 text-indigo-400" />
+              <TrendingUp className="h-4 w-4 text-[#00F5D4]" />
               Evolución de sesión en vivo
             </CardTitle>
             <CardDescription>
@@ -362,15 +362,15 @@ export function HomePage({
           </div>
 
           <div className="flex items-center gap-2">
-            <div className="inline-flex rounded-lg border border-white/10 bg-[#09090B] p-0.5 text-[11px]">
+            <div className="inline-flex rounded-lg border border-white/10 bg-[#120E21] p-0.5 text-[11px]">
               <button
                 type="button"
                 onClick={() => setChartMetric('casinoNet')}
                 className={cn(
-                  'rounded-md px-2.5 py-1 font-medium transition-colors',
+                  'rounded-md px-2.5 py-1 font-medium transition-all active:scale-95',
                   chartMetric === 'casinoNet'
-                    ? 'bg-[#18181B] text-zinc-100'
-                    : 'text-zinc-400 hover:text-zinc-200',
+                    ? 'bg-[#231D3A] text-[#F4F0FF] ring-1 ring-[#FF477E]/40'
+                    : 'text-[#A699C9] hover:text-[#F4F0FF]',
                 )}
               >
                 Neto Casino
@@ -379,10 +379,10 @@ export function HomePage({
                 type="button"
                 onClick={() => setChartMetric('totalBalance')}
                 className={cn(
-                  'rounded-md px-2.5 py-1 font-medium transition-colors',
+                  'rounded-md px-2.5 py-1 font-medium transition-all active:scale-95',
                   chartMetric === 'totalBalance'
-                    ? 'bg-[#18181B] text-zinc-100'
-                    : 'text-zinc-400 hover:text-zinc-200',
+                    ? 'bg-[#231D3A] text-[#F4F0FF] ring-1 ring-[#00F5D4]/40'
+                    : 'text-[#A699C9] hover:text-[#F4F0FF]',
                 )}
               >
                 Saldo Total
@@ -409,13 +409,13 @@ export function HomePage({
 
         <CardContent>
           {sessionHistory.length === 0 ? (
-            <div className="flex h-48 flex-col items-center justify-center rounded-lg border border-dashed border-white/10 bg-[#09090B]/60 px-4 text-center">
-              <TrendingUp className="mb-2 h-5 w-5 text-zinc-600" />
-              <p className="text-xs font-medium text-zinc-400">
+            <div className="flex h-48 flex-col items-center justify-center rounded-xl border border-dashed border-white/15 bg-[#120E21]/70 px-4 text-center">
+              <TrendingUp className="mb-2 h-5 w-5 text-[#FF477E]/70" />
+              <p className="text-xs font-medium text-[#D6CCF2]">
                 Aún no hay puntos registrados en esta sesión
               </p>
-              <p className="mt-1 text-[11px] text-zinc-500">
-                Ejecuta una consulta <code className="font-mono text-zinc-400">*bal</code> o
+              <p className="mt-1 text-[11px] text-[#A699C9]">
+                Ejecuta una consulta <code className="font-mono text-[#00F5D4]">*bal</code> o
                 inicia una partida de casino para ver la curva en tiempo real.
               </p>
             </div>
@@ -427,29 +427,29 @@ export function HomePage({
                   margin={{ top: 8, right: 8, left: 0, bottom: 0 }}
                 >
                   <defs>
-                    <linearGradient id="sotanoAreaGradient" x1="0" y1="0" x2="0" y2="1">
+                    <linearGradient id="farmeaAreaGradient" x1="0" y1="0" x2="0" y2="1">
                       <stop
                         offset="5%"
-                        stopColor={chartMetric === 'casinoNet' ? '#6366F1' : '#10B981'}
-                        stopOpacity={0.35}
+                        stopColor={chartMetric === 'casinoNet' ? '#FF477E' : '#00F5D4'}
+                        stopOpacity={0.38}
                       />
                       <stop
                         offset="95%"
-                        stopColor={chartMetric === 'casinoNet' ? '#6366F1' : '#10B981'}
+                        stopColor={chartMetric === 'casinoNet' ? '#FF477E' : '#00F5D4'}
                         stopOpacity={0}
                       />
                     </linearGradient>
                   </defs>
-                  <CartesianGrid stroke="rgba(255,255,255,0.06)" vertical={false} />
+                  <CartesianGrid stroke="rgba(244,240,255,0.06)" vertical={false} />
                   <XAxis
                     dataKey="time"
-                    stroke="#71717A"
+                    stroke="#8778B0"
                     fontSize={10}
                     tickLine={false}
                     axisLine={false}
                   />
                   <YAxis
-                    stroke="#71717A"
+                    stroke="#8778B0"
                     fontSize={10}
                     tickLine={false}
                     axisLine={false}
@@ -458,13 +458,13 @@ export function HomePage({
                   />
                   <RechartsTooltip
                     contentStyle={{
-                      backgroundColor: '#18181B',
-                      border: '1px solid rgba(255,255,255,0.1)',
-                      borderRadius: '8px',
+                      backgroundColor: '#1A162B',
+                      border: '1px solid rgba(255,71,126,0.35)',
+                      borderRadius: '10px',
                       fontSize: '12px',
                       fontFamily: 'JetBrains Mono, monospace',
                     }}
-                    labelStyle={{ color: '#A1A1AA', marginBottom: '4px' }}
+                    labelStyle={{ color: '#A699C9', marginBottom: '4px' }}
                     formatter={(value: number) => [
                       `${value.toLocaleString()} Sotcoins`,
                       chartMetric === 'casinoNet' ? 'Balance Casino' : 'Saldo Total',
@@ -473,9 +473,9 @@ export function HomePage({
                   <Area
                     type="monotone"
                     dataKey={chartMetric}
-                    stroke={chartMetric === 'casinoNet' ? '#818CF8' : '#34D399'}
+                    stroke={chartMetric === 'casinoNet' ? '#FF477E' : '#00F5D4'}
                     strokeWidth={2}
-                    fill="url(#sotanoAreaGradient)"
+                    fill="url(#farmeaAreaGradient)"
                     isAnimationActive={false}
                   />
                 </AreaChart>
@@ -533,8 +533,8 @@ export function HomePage({
                   className={cn(
                     'flex flex-col justify-between transition-colors',
                     acc.pausedByCaptcha
-                      ? 'border-rose-500/50 bg-[#111114]'
-                      : 'hover:border-white/20',
+                      ? 'border-rose-500/60 bg-[#1A162B]'
+                      : 'hover:border-[#FF477E]/35',
                   )}
                 >
                   <div className="space-y-3.5 p-4">
@@ -564,7 +564,7 @@ export function HomePage({
                     </div>
 
                     {/* Core Metrics */}
-                    <div className="grid grid-cols-3 gap-2 rounded-lg border border-white/5 bg-[#18181B] p-2.5 text-[11px]">
+                    <div className="grid grid-cols-3 gap-2 rounded-lg border border-white/10 bg-[#120E21] p-2.5 text-[11px]">
                       <div className="min-w-0">
                         <span className="flex items-center gap-1 text-[10px] text-zinc-500">
                           <Hash className="h-3 w-3" /> Canal
@@ -597,17 +597,17 @@ export function HomePage({
                     </div>
 
                     {/* SótanoBotAPP Balance Block */}
-                    <div className="rounded-lg border border-white/10 bg-[#09090B]/80 p-2.5">
+                    <div className="rounded-lg border border-white/10 bg-[#120E21]/90 p-2.5">
                       <div className="mb-1.5 flex items-center justify-between">
-                        <span className="flex items-center gap-1 text-[10px] font-medium uppercase tracking-wider text-zinc-400">
-                          <Wallet className="h-3 w-3 text-emerald-400" />
+                        <span className="flex items-center gap-1 text-[10px] font-medium uppercase tracking-wider text-[#A699C9]">
+                          <Wallet className="h-3 w-3 text-[#00F5D4]" />
                           SótanoBotAPP
                         </span>
                         <button
                           type="button"
                           disabled={checkingBalId === acc.id}
                           onClick={() => handleManualBal(acc.id, acc.alias)}
-                          className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-[#18181B] px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-300 transition hover:border-emerald-500/40 hover:bg-emerald-500/10 disabled:opacity-50"
+                          className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-[#231D3A] px-2 py-0.5 font-mono text-[10px] font-medium text-[#00F5D4] transition-all active:scale-95 hover:border-[#00F5D4]/50 hover:bg-[#00F5D4]/15 disabled:opacity-50"
                         >
                           <RefreshCw
                             className={cn(
@@ -660,7 +660,7 @@ export function HomePage({
                     <Button
                       variant="ghost"
                       size="sm"
-                      className="text-indigo-300 hover:bg-indigo-500/10 hover:text-indigo-200"
+                      className="text-[#FF85AA] hover:bg-[#FF477E]/15 hover:text-[#F4F0FF]"
                       onClick={() => onOpenAccountCommands(acc.id)}
                     >
                       <SlidersHorizontal className="h-3.5 w-3.5" />
@@ -777,7 +777,7 @@ export function HomePage({
 
                 <Separator />
 
-                <div className="space-y-3 rounded-lg border border-white/10 bg-[#18181B] p-3.5">
+                <div className="space-y-3 rounded-lg border border-white/10 bg-[#120E21] p-3.5">
                   <div className="flex items-center justify-between gap-3">
                     <div>
                       <p className="text-xs font-medium text-zinc-100">Cuenta habilitada</p>

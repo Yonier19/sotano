@@ -1,4 +1,4 @@
-import type { BotCommand } from '../data/models.js';
+import { inferBotTarget, type BotCommand } from '../data/models.js';
 import type { CommandModule } from './commandModule.js';
 import { BlackjackCommandModule } from '../commands/blackjack/blackjackCommand.js';
 import {
@@ -16,6 +16,12 @@ import { FishCommandModule } from '../commands/fish/fishCommand.js';
 import { FootballCommandModule } from '../commands/football/footballCommand.js';
 import { GenericCommandModule } from '../commands/generic/genericCommand.js';
 import { MineCommandModule } from '../commands/mine/mineCommand.js';
+import {
+  SotanoAnimeCommandModule,
+  SotanoEmojiCommandModule,
+  SotanoPeliculaCommandModule,
+  SotanoTriviaCommandModule,
+} from '../commands/minigames/minigameCommand.js';
 import { MissionsCommandModule } from '../commands/missions/missionsCommand.js';
 import { PetCommandModule } from '../commands/pet/petCommand.js';
 import { RuletaCommandModule } from '../commands/ruleta/ruletaCommand.js';
@@ -118,7 +124,13 @@ export class CommandRegistry {
    * Factory producing the default BotCommand list from all registered modules.
    */
   createDefaultCommands(): BotCommand[] {
-    return this.list().map((module) => module.defaultCommand());
+    return this.list().map((module) => {
+      const cmd = module.defaultCommand();
+      return {
+        ...cmd,
+        botTarget: inferBotTarget(cmd),
+      };
+    });
   }
 }
 
@@ -155,6 +167,10 @@ export function createDefaultCommandRegistry(): CommandRegistry {
     .register(new SotanoCarreraCommandModule())
     .register(new SotanoCarreraPremioCommandModule())
     .register(new SotanoPuertasCommandModule())
-    .register(new SotanoSupervivenciaCommandModule());
+    .register(new SotanoSupervivenciaCommandModule())
+    .register(new SotanoTriviaCommandModule())
+    .register(new SotanoEmojiCommandModule())
+    .register(new SotanoPeliculaCommandModule())
+    .register(new SotanoAnimeCommandModule());
   return registry;
 }

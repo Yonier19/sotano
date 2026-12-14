@@ -56,6 +56,7 @@ export class CrimeCommandModule extends BaseCommandModule {
       id: this.id,
       name: this.name,
       commandText: '!crime',
+      botTarget: 'Nekotina',
       intervalSec: this.defaultIntervalSec,
       enabled: true,
       autoConfirmButton: true,

@@ -157,7 +157,7 @@ export function SotanoEconomySection({
         </CardHeader>
 
         <CardContent className="grid gap-4 sm:grid-cols-2">
-          <div className="flex items-center justify-between gap-3 rounded-lg border border-white/5 bg-[#18181B] px-3.5 py-2.5">
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-white/5 bg-[#120E21] px-3.5 py-2.5">
             <div>
               <p className="text-xs font-medium text-zinc-100">Auto-depósito tras ganancias</p>
               <p className="text-[11px] text-zinc-400">
@@ -172,7 +172,7 @@ export function SotanoEconomySection({
             />
           </div>
 
-          <div className="space-y-1.5 rounded-lg border border-white/5 bg-[#18181B] px-3.5 py-2.5">
+          <div className="space-y-1.5 rounded-lg border border-white/5 bg-[#120E21] px-3.5 py-2.5">
             <Label htmlFor="eco-reserve">Reserva de cartera para casino (keepWalletReserve)</Label>
             <Input
               id="eco-reserve"
@@ -223,7 +223,7 @@ export function SotanoEconomySection({
               </div>
 
               <div className="mt-4 space-y-2">
-                <div className="flex items-center justify-between rounded-lg border border-white/5 bg-[#18181B] px-2.5 py-1.5 font-mono text-[11px] tabular-nums">
+                <div className="flex items-center justify-between rounded-lg border border-white/5 bg-[#120E21] px-2.5 py-1.5 font-mono text-[11px] tabular-nums">
                   <span className="flex items-center gap-1 text-zinc-300">
                     <Clock className="h-3 w-3 text-zinc-500" />
                     {formatDuration(cmd.intervalSec)}

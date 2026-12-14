@@ -48,6 +48,7 @@ export class FootballCommandModule extends BaseCommandModule {
       id: this.id,
       name: this.name,
       commandText: '*football',
+      botTarget: 'Sotano',
       intervalSec: this.defaultIntervalSec,
       enabled: false,
       autoConfirmButton: true,

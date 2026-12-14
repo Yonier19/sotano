@@ -23,6 +23,7 @@ export class SotanoWorkCommandModule extends BaseCommandModule {
       id: this.id,
       name: this.name,
       commandText: '*work',
+      botTarget: 'Sotano',
       intervalSec: this.defaultIntervalSec,
       enabled: false,
       autoConfirmButton: false,

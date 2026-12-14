@@ -200,7 +200,7 @@ export function ConsolePage({ logs, accounts, incidents, terminal3 }: ConsolePag
           </div>
         </Card>
 
-        <Card className="overflow-hidden bg-[#09090B]">
+        <Card className="overflow-hidden bg-[#0B0815]">
           <ScrollArea viewportRef={viewportRef} className="h-[520px] p-3.5">
             {filteredLogs.length === 0 ? (
               <div className="flex h-[480px] items-center justify-center font-mono text-xs text-zinc-500">
@@ -225,7 +225,7 @@ export function ConsolePage({ logs, accounts, incidents, terminal3 }: ConsolePag
                       </span>
                       <span className="shrink-0 text-zinc-500">({entry.source})</span>
                       {accountLabel && (
-                        <span className="shrink-0 rounded bg-[#18181B] px-1.5 py-0.2 text-[10px] text-indigo-300 ring-1 ring-inset ring-white/10">
+                        <span className="shrink-0 rounded bg-[#231D3A] px-1.5 py-0.2 text-[10px] text-[#00F5D4] ring-1 ring-inset ring-[#00F5D4]/25">
                           {accountLabel}
                         </span>
                       )}
@@ -305,9 +305,9 @@ export function ConsolePage({ logs, accounts, incidents, terminal3 }: ConsolePag
           </Button>
         </div>
 
-        <Card className="overflow-hidden bg-[#09090B]">
+        <Card className="overflow-hidden bg-[#0B0815]">
           <ScrollArea className="h-[480px] p-4">
-            <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed tabular-nums text-emerald-300">
+            <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed tabular-nums text-[#00F5D4]">
               {terminal3}
             </pre>
           </ScrollArea>

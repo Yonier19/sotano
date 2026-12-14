@@ -217,10 +217,20 @@ describe('SótanoBotAPP Tienda, Admin Casino & Eventos + run-now API', () => {
     });
 
     try {
+      const regRes = await app.inject({
+        method: 'POST',
+        url: '/api/auth/register',
+        payload: { username: 'test_admin', password: 'password123' },
+      });
+      const authHeaders = {
+        Authorization: `Bearer ${(regRes.json() as { token: string }).token}`,
+      };
+
       // Valid *carrera with [min] [max] override
       const okCarrera = await app.inject({
         method: 'POST',
         url: '/api/accounts/acc-run/commands/sotano-carrera/run-now',
+        headers: authHeaders,
         payload: { commandTextOverride: '*carrera 200 1500' },
       });
       expect(okCarrera.statusCode).toBe(200);
@@ -233,6 +243,7 @@ describe('SótanoBotAPP Tienda, Admin Casino & Eventos + run-now API', () => {
       const okBuy = await app.inject({
         method: 'POST',
         url: '/api/accounts/acc-run/commands/sotano-buy/run-now',
+        headers: authHeaders,
         payload: { commandTextOverride: '*buy membresia' },
       });
       expect(okBuy.statusCode).toBe(200);
@@ -242,6 +253,7 @@ describe('SótanoBotAPP Tienda, Admin Casino & Eventos + run-now API', () => {
       const badBuy = await app.inject({
         method: 'POST',
         url: '/api/accounts/acc-run/commands/sotano-buy/run-now',
+        headers: authHeaders,
         payload: {},
       });
       expect(badBuy.statusCode).toBe(400);

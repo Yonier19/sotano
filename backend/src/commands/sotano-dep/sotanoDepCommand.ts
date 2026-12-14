@@ -75,6 +75,7 @@ export class SotanoDepCommandModule extends BaseCommandModule {
       id: this.id,
       name: this.name,
       commandText: '*dep all',
+      botTarget: 'Sotano',
       intervalSec: this.defaultIntervalSec,
       enabled: false,
       autoConfirmButton: false,

@@ -1,48 +1,119 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   FlaskConical,
   Home,
+  LogOut,
   Play,
   Radio,
   Settings,
+  Shield,
   ShieldAlert,
   SlidersHorizontal,
   Square,
   Terminal,
+  UserCircle2,
   Users,
   X,
 } from 'lucide-react';
 import { Toaster, toast } from 'sonner';
-import { sotanoApi } from './api';
+import { getStoredAuthToken, setStoredAuthToken, sotanoApi } from './api';
 import { Badge } from './components/ui/badge';
 import { Button } from './components/ui/button';
 import { TooltipProvider } from './components/ui/tooltip';
 import { useSotanoSocket } from './hooks/useSotanoSocket';
 import { cn } from './lib/utils';
+import { AdminPage } from './pages/AdminPage';
 import { CommandsPage } from './pages/CommandsPage';
 import { ConsolePage } from './pages/ConsolePage';
 import { HomePage } from './pages/HomePage';
+import { LoginPage } from './pages/LoginPage';
 import { SettingsPage } from './pages/SettingsPage';
-import type { NavTab } from './types';
+import type { AuthUser, NavTab } from './types';
 
-const NAV_ITEMS: Array<{ id: NavTab; label: string; subtitle: string; icon: typeof Home }> = [
+const BASE_NAV_ITEMS: Array<{ id: NavTab; label: string; subtitle: string; icon: typeof Home }> = [
   { id: 'home', label: 'Inicio', subtitle: 'Resumen, gráfica y cuentas', icon: Home },
   {
     id: 'commands',
     label: 'Comandos',
-    subtitle: 'Nekotina, Casino y Economía EL SÓTANO',
+    subtitle: 'Nekotina, Casino, Economía y Minijuegos',
     icon: SlidersHorizontal,
   },
   { id: 'console', label: 'Consola', subtitle: 'Logs en vivo, diagnóstico y Terminal 3', icon: Terminal },
   { id: 'settings', label: 'Ajustes', subtitle: 'Bots, retardos y respaldo JSON', icon: Settings },
 ];
 
+const ADMIN_NAV_ITEM: { id: NavTab; label: string; subtitle: string; icon: typeof Home } = {
+  id: 'admin',
+  label: 'Admin',
+  subtitle: 'Auditoría de usuarios, Gateway y métricas',
+  icon: Shield,
+};
+
 export default function App() {
-  const socket = useSotanoSocket();
+  const [authChecking, setAuthChecking] = useState(true);
+  const [authToken, setAuthToken] = useState<string | null>(() => getStoredAuthToken());
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [hasUsers, setHasUsers] = useState(true);
+
+  const socket = useSotanoSocket(authUser ? authToken : null);
   const [activeTab, setActiveTab] = useState<NavTab>('home');
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const [busyService, setBusyService] = useState(false);
   const [busyDryRun, setBusyDryRun] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void sotanoApi
+      .getAuthMe()
+      .then((res) => {
+        if (!active) return;
+        setHasUsers(res.hasUsers);
+        if (res.authenticated && res.user) {
+          setAuthUser(res.user);
+          setAuthToken(getStoredAuthToken());
+        } else {
+          setStoredAuthToken(null);
+          setAuthToken(null);
+          setAuthUser(null);
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        setStoredAuthToken(null);
+        setAuthToken(null);
+        setAuthUser(null);
+      })
+      .finally(() => {
+        if (active) setAuthChecking(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const navItems = useMemo(
+    () => (authUser?.role === 'admin' ? [...BASE_NAV_ITEMS, ADMIN_NAV_ITEM] : BASE_NAV_ITEMS),
+    [authUser?.role],
+  );
+
+  useEffect(() => {
+    if (activeTab === 'admin' && authUser?.role !== 'admin') {
+      setActiveTab('home');
+    }
+  }, [activeTab, authUser?.role]);
+
+  const handleLogout = async () => {
+    try {
+      await sotanoApi.logout();
+    } catch {
+      // Ignore network error on logout
+    }
+    setStoredAuthToken(null);
+    setAuthToken(null);
+    setAuthUser(null);
+    setActiveTab('home');
+    toast.info('Sesión cerrada');
+  };
 
   const dryRun = socket.state?.dryRun ?? false;
 
@@ -52,8 +123,8 @@ export default function App() {
   );
 
   const activeNavMeta = useMemo(
-    () => NAV_ITEMS.find((n) => n.id === activeTab) ?? NAV_ITEMS[0]!,
-    [activeTab],
+    () => navItems.find((n) => n.id === activeTab) ?? navItems[0]!,
+    [activeTab, navItems],
   );
 
   const handleOpenAccountCommands = useCallback((accountId: string) => {
@@ -66,10 +137,10 @@ export default function App() {
     try {
       if (socket.serviceRunning) {
         await sotanoApi.stopService();
-        toast.warning('Servicio Sótano detenido');
+        toast.warning('Motor Farmea detenido');
       } else {
         await sotanoApi.startService();
-        toast.success('Servicio Sótano iniciado');
+        toast.success('Motor Farmea iniciado');
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Error al cambiar el estado del servicio');
@@ -90,23 +161,49 @@ export default function App() {
     }
   };
 
+  // Mandatory Auth Guard: hide sidebar, dashboard, and block /ws until authenticated
+  if (authChecking) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#0F0C1B] text-xs text-[#A699C9]">
+        Verificando sesión JWT en Farmea...
+        <Toaster theme="dark" position="bottom-right" richColors />
+      </div>
+    );
+  }
+
+  if (!authUser || !authToken) {
+    return (
+      <>
+        <LoginPage
+          hasUsers={hasUsers}
+          onAuthenticated={(token, user) => {
+            setAuthToken(token);
+            setAuthUser(user);
+            setHasUsers(true);
+          }}
+        />
+        <Toaster theme="dark" position="bottom-right" richColors />
+      </>
+    );
+  }
+
   return (
     <TooltipProvider delayDuration={200}>
-      <div className="flex min-h-screen bg-[#09090B] text-zinc-100">
+      <div className="flex min-h-screen bg-[#0F0C1B] text-[#F4F0FF]">
         {/* Desktop Fixed Sidebar (>= md) */}
-        <aside className="fixed inset-y-0 left-0 z-30 hidden w-56 flex-col border-r border-white/10 bg-[#09090B] md:flex">
+        <aside className="fixed inset-y-0 left-0 z-30 hidden w-56 flex-col border-r border-white/10 bg-[#130F23] md:flex">
           <div className="flex h-14 items-center gap-2.5 border-b border-white/10 px-4">
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-500/15 font-mono text-xs font-bold text-indigo-400 ring-1 ring-inset ring-indigo-500/35">
-              S
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-[#FF477E] to-[#9B5DE5] font-mono text-xs font-bold text-white shadow-[0_0_16px_rgba(255,71,126,0.35)]">
+              F
             </div>
             <div className="min-w-0">
-              <p className="truncate text-sm font-semibold tracking-tight text-zinc-100">Sótano</p>
-              <p className="truncate text-[10px] text-zinc-500">Multi-Bot Automation</p>
+              <p className="truncate text-sm font-bold tracking-tight text-[#F4F0FF]">Farmea</p>
+              <p className="truncate text-[10px] text-[#00F5D4]">Automatización 24/7</p>
             </div>
           </div>
 
           <nav className="flex-1 space-y-1 p-2.5">
-            {NAV_ITEMS.map((item) => {
+            {navItems.map((item) => {
               const Icon = item.icon;
               const isActive = activeTab === item.id;
               return (
@@ -115,21 +212,27 @@ export default function App() {
                   type="button"
                   onClick={() => setActiveTab(item.id)}
                   className={cn(
-                    'flex w-full items-center justify-between rounded-lg px-3 py-2 text-xs font-medium transition-colors',
+                    'flex w-full items-center justify-between rounded-xl px-3 py-2 text-xs font-medium transition-all active:scale-95',
                     isActive
-                      ? 'bg-[#18181B] text-zinc-100 ring-1 ring-inset ring-white/10'
-                      : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200',
+                      ? 'bg-[#231D3A] text-[#F4F0FF] ring-1 ring-inset ring-[#FF477E]/45 shadow-[0_0_14px_rgba(255,71,126,0.14)]'
+                      : 'text-[#A699C9] hover:bg-white/[0.05] hover:text-[#F4F0FF]',
                   )}
                 >
                   <span className="flex items-center gap-2.5">
                     <Icon
-                      className={cn('h-4 w-4', isActive ? 'text-indigo-400' : 'text-zinc-500')}
+                      className={cn('h-4 w-4', isActive ? 'text-[#FF477E]' : 'text-[#8778B0]')}
                     />
                     {item.label}
                   </span>
 
+                  {item.id === 'commands' && socket.pendingMinigameQuestions.length > 0 && (
+                    <span className="rounded-full bg-amber-400/20 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-amber-300">
+                      {socket.pendingMinigameQuestions.length}
+                    </span>
+                  )}
+
                   {item.id === 'console' && socket.incidents.length > 0 && (
-                    <span className="rounded-full bg-rose-500/20 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-rose-300">
+                    <span className="rounded-full bg-[#FF477E]/25 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[#FF85AA]">
                       {socket.incidents.length}
                     </span>
                   )}
@@ -138,21 +241,43 @@ export default function App() {
             })}
           </nav>
 
-          {/* Sidebar Live WS Status Footer */}
-          <div className="border-t border-white/10 p-3">
-            <div className="flex items-center justify-between rounded-lg border border-white/10 bg-[#111114] px-2.5 py-2">
+          {/* Sidebar Account & Live WS Status Footer */}
+          <div className="space-y-2 border-t border-white/10 p-3">
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[#FF477E]/25 bg-[#1A162B] px-2.5 py-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <UserCircle2 className="h-4 w-4 shrink-0 text-[#FF477E]" />
+                <div className="min-w-0">
+                  <p className="truncate text-[11px] font-semibold text-[#F4F0FF]">
+                    {authUser.username}
+                  </p>
+                  <p className="truncate text-[10px] text-[#00F5D4]/85">
+                    {authUser.role === 'admin' ? 'Administrador' : 'Usuario'} · JWT
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="rounded-lg p-1 text-[#A699C9] transition-all active:scale-95 hover:bg-white/10 hover:text-[#F4F0FF]"
+                title="Cerrar sesión"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between rounded-xl border border-white/10 bg-[#1A162B] px-2.5 py-2">
               <div className="flex items-center gap-2">
                 <span
                   className={cn(
                     'h-2 w-2 rounded-full',
                     socket.connected
-                      ? 'bg-emerald-400'
+                      ? 'bg-[#00F5D4] shadow-[0_0_8px_#00F5D4]'
                       : socket.reconnecting
                         ? 'animate-pulse bg-amber-400'
                         : 'bg-rose-500',
                   )}
                 />
-                <span className="text-[11px] font-medium text-zinc-300">
+                <span className="text-[11px] font-medium text-[#D6CCF2]">
                   {socket.connected
                     ? 'WS en vivo'
                     : socket.reconnecting
@@ -160,7 +285,7 @@ export default function App() {
                       : 'Desconectado'}
                 </span>
               </div>
-              <Radio className="h-3.5 w-3.5 text-zinc-500" />
+              <Radio className="h-3.5 w-3.5 text-[#00F5D4]" />
             </div>
           </div>
         </aside>
@@ -168,27 +293,38 @@ export default function App() {
         {/* Main Shell (offset by sidebar on desktop) */}
         <div className="flex min-h-screen flex-1 flex-col pb-16 md:pl-56 md:pb-0">
           {/* Global Sticky Topbar */}
-          <header className="sticky top-0 z-20 border-b border-white/10 bg-[#09090B]/90 backdrop-blur-md">
+          <header className="sticky top-0 z-20 border-b border-white/10 bg-[#0F0C1B]/90 backdrop-blur-md">
             <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-3 px-4 sm:px-6">
               <div className="flex min-w-0 items-center gap-3">
                 {/* Mobile Brand Mark */}
-                <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-indigo-500/15 font-mono text-xs font-bold text-indigo-400 ring-1 ring-indigo-500/35 md:hidden">
-                  S
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[#FF477E] to-[#9B5DE5] font-mono text-xs font-bold text-white shadow-[0_0_12px_rgba(255,71,126,0.35)] md:hidden">
+                  F
                 </div>
                 <div className="min-w-0">
-                  <h1 className="truncate text-sm font-semibold tracking-tight text-zinc-100">
+                  <h1 className="truncate text-sm font-semibold tracking-tight text-[#F4F0FF]">
                     {activeNavMeta.label}
                   </h1>
-                  <p className="hidden truncate text-[11px] text-zinc-500 sm:block">
+                  <p className="hidden truncate text-[11px] text-[#A699C9] sm:block">
                     {activeNavMeta.subtitle}
                   </p>
                 </div>
               </div>
 
               <div className="flex shrink-0 items-center gap-2">
+                {/* Mobile Auth Logout Button */}
+                <button
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[#FF477E]/35 bg-[#FF477E]/15 px-2.5 text-[11px] font-medium text-[#FF85AA] transition-all active:scale-95 hover:bg-[#FF477E]/25 md:hidden"
+                  title={`Sesión: ${authUser.username} (clic para cerrar)`}
+                >
+                  <UserCircle2 className="h-3.5 w-3.5" />
+                  <span className="max-w-[80px] truncate">{authUser.username}</span>
+                </button>
+
                 {/* Active Accounts Counter */}
-                <Badge tone="neutral" className="hidden font-mono tabular-nums sm:inline-flex">
-                  <Users className="h-3 w-3 text-zinc-400" />
+                <Badge tone="cyan" className="hidden font-mono tabular-nums sm:inline-flex">
+                  <Users className="h-3 w-3" />
                   {activeAccountsCount}/{socket.accounts.length} activas
                 </Badge>
 
@@ -197,7 +333,7 @@ export default function App() {
                   <span
                     className={cn(
                       'h-1.5 w-1.5 rounded-full',
-                      socket.serviceRunning ? 'animate-pulse bg-emerald-400' : 'bg-zinc-500',
+                      socket.serviceRunning ? 'animate-pulse bg-emerald-400' : 'bg-[#8778B0]',
                     )}
                   />
                   {socket.serviceRunning ? 'En ejecución' : 'Detenido'}
@@ -209,10 +345,10 @@ export default function App() {
                   disabled={busyDryRun}
                   onClick={handleToggleDryRun}
                   className={cn(
-                    'inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium transition-colors disabled:opacity-50',
+                    'inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium transition-all active:scale-95 disabled:opacity-50',
                     dryRun
-                      ? 'border-amber-500/40 bg-amber-500/15 text-amber-300 hover:bg-amber-500/20'
-                      : 'border-white/10 bg-[#111114] text-zinc-400 hover:border-white/20 hover:text-zinc-200',
+                      ? 'border-amber-400/45 bg-amber-400/15 text-amber-300 hover:bg-amber-400/20'
+                      : 'border-white/10 bg-[#1A162B] text-[#A699C9] hover:border-[#00F5D4]/35 hover:text-[#F4F0FF]',
                   )}
                   title="Alternar modo simulación sin llamadas a Discord"
                 >
@@ -221,7 +357,7 @@ export default function App() {
                   <span
                     className={cn(
                       'h-1.5 w-1.5 rounded-full',
-                      dryRun ? 'bg-amber-400' : 'bg-zinc-600',
+                      dryRun ? 'bg-amber-400' : 'bg-[#5E5285]',
                     )}
                   />
                 </button>
@@ -364,6 +500,8 @@ export default function App() {
                 nextRunTimestamps={socket.nextRunTimestamps}
                 selectedAccountId={selectedAccountId}
                 onSelectAccountId={setSelectedAccountId}
+                pendingMinigameQuestions={socket.pendingMinigameQuestions}
+                onDismissPendingMinigameQuestion={socket.dismissPendingMinigameQuestion}
               />
             )}
 
@@ -379,13 +517,15 @@ export default function App() {
             {activeTab === 'settings' && (
               <SettingsPage settings={socket.state?.settings ?? null} />
             )}
+
+            {activeTab === 'admin' && authUser.role === 'admin' && <AdminPage />}
           </main>
         </div>
 
         {/* Mobile Bottom Navigation (< md) */}
-        <nav className="fixed bottom-0 left-0 right-0 z-30 border-t border-white/10 bg-[#09090B]/95 backdrop-blur-md md:hidden">
-          <div className="grid grid-cols-4">
-            {NAV_ITEMS.map((item) => {
+        <nav className="fixed bottom-0 left-0 right-0 z-30 border-t border-white/10 bg-[#130F23]/95 backdrop-blur-md md:hidden">
+          <div className={cn('grid', navItems.length === 5 ? 'grid-cols-5' : 'grid-cols-4')}>
+            {navItems.map((item) => {
               const Icon = item.icon;
               const isActive = activeTab === item.id;
               return (
@@ -394,8 +534,8 @@ export default function App() {
                   type="button"
                   onClick={() => setActiveTab(item.id)}
                   className={cn(
-                    'flex flex-col items-center justify-center gap-1 py-2 text-[10px] font-medium transition-colors',
-                    isActive ? 'text-indigo-400' : 'text-zinc-500',
+                    'flex flex-col items-center justify-center gap-1 py-2 text-[10px] font-medium transition-all active:scale-95',
+                    isActive ? 'text-[#FF477E]' : 'text-[#8778B0]',
                   )}
                 >
                   <Icon className="h-4 w-4" />

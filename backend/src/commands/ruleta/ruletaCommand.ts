@@ -39,6 +39,7 @@ export class RuletaCommandModule extends BaseCommandModule {
       id: this.id,
       name: this.name,
       commandText: '*ruleta',
+      botTarget: 'Sotano',
       intervalSec: this.defaultIntervalSec,
       enabled: false,
       autoConfirmButton: true,

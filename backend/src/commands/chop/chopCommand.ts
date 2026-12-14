@@ -233,6 +233,7 @@ export class ChopCommandModule extends BaseCommandModule {
       name: this.name,
       commandText: '!chop 1',
       category: 'nekotina',
+      botTarget: 'Nekotina',
       intervalSec: this.defaultIntervalSec,
       enabled: false,
       autoConfirmButton: true,

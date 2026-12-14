@@ -42,6 +42,7 @@ function makeCustomCommand(overrides: Partial<BotCommand> = {}): BotCommand {
     id: 'custom-daily',
     name: 'Daily Custom',
     commandText: '!daily',
+    botTarget: 'Nekotina',
     intervalSec: 86400,
     enabled: true,
     autoConfirmButton: true,
@@ -157,6 +158,10 @@ describe('CommandRegistry & modular command system', () => {
       'sotano-carrera-premio',
       'sotano-puertas',
       'sotano-supervivencia',
+      'sotano-trivia',
+      'sotano-emoji',
+      'sotano-pelicula',
+      'sotano-anime',
     ]);
 
     expect(registry.resolve('mine').id).toBe('mine');

@@ -23,6 +23,7 @@ export class SotanoCofreCommandModule extends BaseCommandModule {
       id: this.id,
       name: this.name,
       commandText: '*cofre',
+      botTarget: 'Sotano',
       intervalSec: this.defaultIntervalSec,
       enabled: false,
       autoConfirmButton: false,

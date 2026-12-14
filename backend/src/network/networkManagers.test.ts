@@ -47,6 +47,7 @@ function makeDummyCommand(id = 'mine', commandText = '!mine 10'): BotCommand {
     id,
     name: id,
     commandText,
+    botTarget: commandText.trim().startsWith('*') ? 'Sotano' : 'Nekotina',
     intervalSec: 60,
     enabled: true,
     autoConfirmButton: true,

@@ -20,6 +20,7 @@ export class GenericCommandModule extends BaseCommandModule {
       id: this.id,
       name: this.name,
       commandText: '!custom',
+      botTarget: 'Nekotina',
       intervalSec: this.defaultIntervalSec,
       enabled: true,
       autoConfirmButton: false,

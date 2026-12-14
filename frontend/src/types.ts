@@ -10,6 +10,7 @@ export interface BotCommand {
   name: string;
   commandText: string;
   category?: string;
+  botTarget?: string;
   intervalSec: number;
   enabled: boolean;
   autoConfirmButton: boolean;
@@ -191,6 +192,7 @@ export interface AppState {
   version: number;
   updatedAt: string;
   dryRun: boolean;
+  serviceAutoStart?: boolean;
   settings: GlobalSettings;
   accounts: AccountProfile[];
   commands: BotCommand[];
@@ -275,6 +277,158 @@ export interface StateEnvelope {
   sotanoBalances?: SotanoBalancesMap;
 }
 
+export interface ToggleBotResponse extends StateEnvelope {
+  ok: boolean;
+  botTarget: string;
+  enabled: boolean;
+  updatedCount: number;
+  affectedCommandIds: string[];
+}
+
+export type UserRole = 'admin' | 'user';
+
+export interface AuthUser {
+  id: string;
+  username: string;
+  email?: string;
+  role: UserRole;
+  createdAt: string;
+  lastActivityAt?: string;
+}
+
+export interface AuthMeResponse {
+  authenticated: boolean;
+  user: AuthUser | null;
+  hasUsers: boolean;
+}
+
+export interface AuthSessionResponse extends StateEnvelope {
+  ok: boolean;
+  token: string;
+  user: AuthUser;
+}
+
+export interface PresetMetadata {
+  code: string;
+  name: string;
+  createdAt: string;
+  createdByUsername?: string;
+  includesSecrets: false;
+  commandCount?: number;
+}
+
+export interface PresetShareResponse {
+  ok: boolean;
+  code: string;
+  preset: PresetMetadata;
+}
+
+export interface PresetImportResponse extends StateEnvelope {
+  ok: boolean;
+  code: string;
+  preset: PresetMetadata;
+}
+
+export type MinigameType = 'trivia' | 'emoji' | 'pelicula' | 'anime';
+export type MinigameDictionary = Record<MinigameType, Record<string, string>>;
+
+export interface MinigameDictionaryResponse {
+  ok?: boolean;
+  dictionary: MinigameDictionary;
+  filePath?: string;
+}
+
+export interface MinigameCategoryResponse {
+  ok?: boolean;
+  category: MinigameType;
+  entries: Record<string, string>;
+  count?: number;
+  dictionary?: MinigameDictionary;
+}
+
+export interface PendingMinigameQuestion {
+  id: string;
+  category: MinigameType;
+  questionText: string;
+  channelId: string;
+  accountId: string;
+  messageId: string;
+  detectedAt: string;
+  buttons?: Array<{ label?: string; custom_id?: string }>;
+}
+
+export interface LearnAndReplyResponse {
+  ok: boolean;
+  category: MinigameType;
+  questionText: string;
+  answer: string;
+  dryRun: boolean;
+  entries: Record<string, string>;
+  dictionary: MinigameDictionary;
+}
+
+export interface AdminUserSummary {
+  id: string;
+  username: string;
+  email?: string;
+  role: UserRole;
+  createdAt: string;
+  lastActivityAt: string;
+  totalDiscordAccounts: number;
+  activeDiscordAccounts: number;
+  gatewayStates: Array<{
+    accountId: string;
+    alias: string;
+    enabled: boolean;
+    pausedByCaptcha: boolean;
+    running: boolean;
+    connectionState: ConnectionState;
+  }>;
+}
+
+export interface AdminCommandAuditRow {
+  accountId: string;
+  accountAlias: string;
+  commandId: string;
+  commandName: string;
+  commandText: string;
+  botTarget: string;
+  enabled: boolean;
+  intervalSec: number;
+  lastExecutedAt: number | null;
+  nextRunAt: number | null;
+  successCount: number;
+  failureCount: number;
+  buttonsConfirmedCount: number;
+  lastStatus: string | null;
+  lastReason: string | null;
+}
+
+export interface AdminOverviewResponse {
+  generatedAt: string;
+  serviceRunning: boolean;
+  dryRun: boolean;
+  users: AdminUserSummary[];
+  commandAudit: AdminCommandAuditRow[];
+  metrics: {
+    totalUsers: number;
+    totalDiscordAccounts: number;
+    activeDiscordAccounts: number;
+    totalCommandsTracked: number;
+    totalCommandsExecuted: number;
+    totalSuccess: number;
+    totalFailures: number;
+    totalButtonsConfirmed: number;
+    diagnosticIncidents: number;
+  };
+}
+
+export interface AdminReportResponse {
+  generatedAt: string;
+  json: AdminOverviewResponse;
+  markdown: string;
+}
+
 export interface DiagnosticsResponse {
   incidents: DiagnosticIncident[];
   markdown: string;
@@ -287,4 +441,4 @@ export interface ToastMessage {
   text: string;
 }
 
-export type NavTab = 'home' | 'commands' | 'console' | 'settings';
+export type NavTab = 'home' | 'commands' | 'console' | 'settings' | 'admin';

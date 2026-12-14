@@ -42,6 +42,14 @@ export class LocalRepository {
   }
 
   /**
+   * Returns the underlying SecretStore instance for sharing AES-256-GCM encryption
+   * with UserAuthStore and per-user token scoping.
+   */
+  getSecretStore(): SecretStore {
+    return this.secretStore;
+  }
+
+  /**
    * Returns a deep clone of the cached in-memory AppState so external callers
    * cannot mutate internal repository state without persisting through saveState.
    */

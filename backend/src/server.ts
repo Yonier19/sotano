@@ -3,9 +3,16 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import cors from '@fastify/cors';
 import fastifyStatic from '@fastify/static';
-import Fastify, { type FastifyInstance } from 'fastify';
+import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
 import { WebSocket, WebSocketServer } from 'ws';
 import { z } from 'zod';
+import {
+  defaultMinigameDictionaryStore,
+  type MinigameDictionaryStore,
+  type MinigameType,
+} from './commands/minigames/minigame-answers.js';
+import type { UnknownMinigameQuestionEvent } from './commands/minigames/minigameCommand.js';
+import { resolveAccountCommand } from './core/commandContext.js';
 import { createDefaultCommandRegistry, type CommandRegistry } from './core/commandRegistry.js';
 import { LiveLogStore } from './data/liveLogStore.js';
 import { LocalRepository } from './data/localRepository.js';
@@ -20,9 +27,14 @@ import {
   GolemConfigSchema,
   MAX_ACCOUNTS,
   SotanoEconomyConfigSchema,
+  createDefaultAppState,
+  inferBotTarget,
+  normalizeBotTarget,
   type AccountProfile,
   type ConsoleLog,
 } from './data/models.js';
+import { PresetStore, applyPresetConfigToState } from './data/presetStore.js';
+import { UserAuthStore, type PublicUserProfile } from './data/userAuthStore.js';
 import type { CasinoSessionSummary } from './data/casinoStatsStore.js';
 import type { SotanoBalancesMap } from './data/sotanoBalanceStore.js';
 import {
@@ -40,6 +52,9 @@ export interface ServerDependencies {
   commandRegistry?: CommandRegistry;
   diagnosticEngine?: DiagnosticEngine;
   engineManager?: EngineManager;
+  userAuthStore?: UserAuthStore;
+  presetStore?: PresetStore;
+  minigameDictionaryStore?: MinigameDictionaryStore;
   frontendDistPath?: string;
   serveFrontendStatic?: boolean;
 }
@@ -57,6 +72,66 @@ const RunNowPayloadSchema = z
     commandTextOverride: z.string().trim().min(1).optional(),
   })
   .optional();
+
+const ToggleBotPayloadSchema = z.object({
+  botTarget: z.string().trim().min(1),
+  enabled: z.boolean(),
+});
+
+const AuthRegisterPayloadSchema = z.object({
+  username: z.string().trim().min(3).max(32),
+  password: z.string().min(6).max(128),
+  email: z.string().trim().email().optional().or(z.literal('')),
+});
+
+const AuthLoginPayloadSchema = z.object({
+  username: z.string().trim().min(1),
+  password: z.string().min(1),
+});
+
+const PresetSharePayloadSchema = z
+  .object({
+    name: z.string().trim().min(1).max(80).optional(),
+  })
+  .optional();
+
+const PresetImportPayloadSchema = z.object({
+  code: z.string().trim().min(1),
+});
+
+const MinigameTypeSchema = z.enum(['trivia', 'emoji', 'pelicula', 'anime']).default('trivia');
+
+const MinigameDictionaryUpsertSchema = z.object({
+  type: MinigameTypeSchema,
+  question: z.string().trim().min(1),
+  answer: z.string().trim().min(1),
+  previousQuestion: z.string().trim().optional(),
+});
+
+const MinigameDictionaryDeleteSchema = z.object({
+  type: MinigameTypeSchema,
+  question: z.string().trim().min(1),
+});
+
+const MinigameCategoryUpsertSchema = z.object({
+  question: z.string().trim().min(1),
+  answer: z.string().trim().min(1),
+  previousQuestion: z.string().trim().optional(),
+});
+
+const MinigameCategoryDeleteSchema = z.object({
+  question: z.string().trim().min(1),
+});
+
+const MinigameLearnAndReplySchema = z.object({
+  id: z.string().trim().optional(),
+  category: z.enum(['trivia', 'emoji', 'pelicula', 'anime']),
+  questionText: z.string().trim().min(1),
+  answer: z.string().trim().min(1),
+  accountId: z.string().trim().min(1),
+  channelId: z.string().trim().optional(),
+  messageId: z.string().trim().optional(),
+});
 
 const AccountUpsertBodySchema = AccountProfileSchema.extend({
   token: z.string().trim().min(1).optional(),
@@ -79,6 +154,23 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
   const { repository, liveLogStore, scheduleStateStore } = deps;
   const commandRegistry = deps.commandRegistry ?? createDefaultCommandRegistry();
   const diagnosticEngine = deps.diagnosticEngine ?? new DiagnosticEngine();
+  const minigameDictionaryStore = deps.minigameDictionaryStore ?? defaultMinigameDictionaryStore;
+  const dataDir = path.dirname(repository.configFilePath);
+  const userAuthStore =
+    deps.userAuthStore ??
+    new UserAuthStore({
+      filePath: path.join(dataDir, 'users.json'),
+      secretStore: repository.getSecretStore(),
+    });
+  await userAuthStore.init();
+
+  const presetStore =
+    deps.presetStore ??
+    new PresetStore({
+      filePath: path.join(dataDir, 'presets.json'),
+    });
+  await presetStore.init();
+
   const engineManager =
     deps.engineManager ??
     new EngineManager({
@@ -87,7 +179,46 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
       scheduleStateStore,
       commandRegistry,
       diagnosticEngine,
+      minigameDictionaryStore,
     });
+
+  let activeUserId: string | null = null;
+
+  function extractBearerToken(request: FastifyRequest): string | null {
+    const authHeader = request.headers.authorization;
+    if (!authHeader || typeof authHeader !== 'string') return null;
+    const match = authHeader.match(/^Bearer\s+(.+)$/i);
+    return match?.[1]?.trim() || null;
+  }
+
+  async function activateUserProfile(user: PublicUserProfile): Promise<void> {
+    if (activeUserId === user.id) return;
+    const storedState = userAuthStore.getUserState(user.id);
+    if (storedState) {
+      await repository.saveState(storedState);
+      await repository.mergeDefaultCommands(commandRegistry.createDefaultCommands());
+      await userAuthStore.syncUserTokensToActiveStore(
+        user.id,
+        storedState.accounts.map((a) => a.id),
+      );
+      await engineManager.syncWithState({ forceAll: true });
+    }
+    activeUserId = user.id;
+  }
+
+  async function persistActiveUserState(userId: string | null = activeUserId): Promise<void> {
+    if (!userId) return;
+    const current = repository.currentState;
+    try {
+      await userAuthStore.saveUserState(userId, current);
+      await userAuthStore.captureActiveTokensForUser(
+        userId,
+        current.accounts.map((a) => a.id),
+      );
+    } catch {
+      // Ignore if user record was not initialized
+    }
+  }
 
   const app = Fastify({
     logger: false,
@@ -98,9 +229,53 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
   });
 
   const wss = new WebSocketServer({
-    server: app.server,
-    path: '/ws',
+    noServer: true,
   });
+
+  const handleUpgrade = (
+    req: import('node:http').IncomingMessage,
+    socket: import('node:stream').Duplex,
+    head: Buffer,
+  ) => {
+    const rawUrl = req.url ?? '/';
+    const parsedUrl = new URL(rawUrl, 'http://localhost');
+    if (parsedUrl.pathname !== '/ws') {
+      socket.destroy();
+      return;
+    }
+
+    const queryToken = parsedUrl.searchParams.get('token')?.trim() ?? '';
+    const authHeader =
+      typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+    const headerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    const token = queryToken || headerMatch?.[1]?.trim() || '';
+
+    if (!token) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    void userAuthStore
+      .verifyToken(token)
+      .then(async (user) => {
+        if (!user) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        await activateUserProfile(user);
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          wss.emit('connection', ws, req);
+        });
+      })
+      .catch(() => {
+        socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+      });
+  };
+
+  app.server.on('upgrade', handleUpgrade);
 
   async function buildStateEnvelope() {
     const state = repository.currentState;
@@ -126,12 +301,52 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
   }
 
   async function broadcastStateUpdate(): Promise<void> {
+    await persistActiveUserState();
     const envelope = await buildStateEnvelope();
     broadcastJson(wss, {
       type: 'state:update',
       ...envelope,
     });
   }
+
+  // Strictly protect all /api/* routes (except login, register, health, auth/me, logout)
+  // and enforce role === "admin" for all /api/admin/* endpoints.
+  app.addHook('preHandler', async (request, reply) => {
+    if (!request.url.startsWith('/api/')) return;
+    if (
+      request.url === '/api/health' ||
+      request.url.startsWith('/api/auth/login') ||
+      request.url.startsWith('/api/auth/register') ||
+      request.url.startsWith('/api/auth/me') ||
+      request.url.startsWith('/api/auth/logout')
+    ) {
+      return;
+    }
+
+    const token = extractBearerToken(request);
+    if (!token) {
+      return reply.code(401).send({
+        error: 'Autenticación requerida. Inicia sesión con JWT para continuar.',
+      });
+    }
+
+    const verified = await userAuthStore.verifyToken(token);
+    if (!verified) {
+      return reply.code(401).send({
+        error: 'Token de sesión inválido o expirado.',
+      });
+    }
+
+    await activateUserProfile(verified);
+
+    if (request.url.startsWith('/api/admin/') || request.url === '/api/admin') {
+      if (verified.role !== 'admin') {
+        return reply.code(403).send({
+          error: 'Acceso denegado: se requiere rol de administrador.',
+        });
+      }
+    }
+  });
 
   wss.on('connection', (socket) => {
     void buildStateEnvelope().then((envelope) => {
@@ -147,6 +362,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
             incidents: diagnosticEngine.getIncidents(),
             terminal3: diagnosticEngine.generateTerminal3Report(),
           },
+          pendingMinigameQuestions: engineManager.minigameResponder.getPendingUnknownQuestions(),
         }),
       );
     });
@@ -191,22 +407,31 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
       sotanoBalances,
     });
   };
+  const onUnknownMinigameQuestion = (question: UnknownMinigameQuestionEvent) => {
+    broadcastJson(wss, {
+      type: 'minigame:unknown_question',
+      question,
+    });
+  };
 
   liveLogStore.on('log', onLog);
   liveLogStore.on('clear', onLogsClear);
   scheduleStateStore.on('change', onScheduleChange);
   engineManager.on('captcha', onCaptchaAlert);
   engineManager.on('statusChange', onEngineStatusChange);
+  engineManager.on('unknownMinigameQuestion', onUnknownMinigameQuestion);
   diagnosticEngine.on('change', onDiagnosticChange);
   engineManager.casinoStatsStore.on('change', onCasinoStatsChange);
   engineManager.sotanoBalanceStore.on('change', onSotanoBalanceChange);
 
   app.addHook('onClose', async () => {
+    app.server.off('upgrade', handleUpgrade);
     liveLogStore.off('log', onLog);
     liveLogStore.off('clear', onLogsClear);
     scheduleStateStore.off('change', onScheduleChange);
     engineManager.off('captcha', onCaptchaAlert);
     engineManager.off('statusChange', onEngineStatusChange);
+    engineManager.off('unknownMinigameQuestion', onUnknownMinigameQuestion);
     diagnosticEngine.off('change', onDiagnosticChange);
     engineManager.casinoStatsStore.off('change', onCasinoStatsChange);
     engineManager.sotanoBalanceStore.off('change', onSotanoBalanceChange);
@@ -216,15 +441,169 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
     });
   });
 
-  // --- Health & Global State ---
+  // --- Health, Auth & Global State ---
 
-  app.get('/api/health', async () => {
+  const buildHealthPayload = () => {
+    const activeAccounts = repository.currentState.accounts.filter(
+      (acc) => acc.enabled && !acc.pausedByCaptcha,
+    ).length;
     return {
       status: 'ok',
-      service: 'sotano-backend',
+      service: 'farmea-backend',
       running: engineManager.isRunning(),
       dryRun: repository.currentState.dryRun,
+      activeAccounts,
+      connectedClients: wss.clients.size,
+      uptimeSec: Math.floor(process.uptime()),
     };
+  };
+
+  // Public unauthenticated health check endpoint for Render uptime monitoring
+  app.get('/health', async () => buildHealthPayload());
+
+  app.get('/api/health', async () => buildHealthPayload());
+
+  app.get('/api/auth/me', async (request) => {
+    const token = extractBearerToken(request);
+    if (!token) {
+      return {
+        authenticated: false,
+        user: null,
+        hasUsers: userAuthStore.hasUsers(),
+      };
+    }
+    const verified = await userAuthStore.verifyToken(token);
+    if (!verified) {
+      return {
+        authenticated: false,
+        user: null,
+        hasUsers: userAuthStore.hasUsers(),
+      };
+    }
+    await activateUserProfile(verified);
+    return {
+      authenticated: true,
+      user: verified,
+      hasUsers: userAuthStore.hasUsers(),
+    };
+  });
+
+  app.post('/api/auth/register', async (request, reply) => {
+    const parsed = AuthRegisterPayloadSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: 'Datos de registro inválidos',
+        details: parsed.error.message,
+      });
+    }
+
+    try {
+      const isFirstUser = !userAuthStore.hasUsers();
+      let seedState = createDefaultAppState();
+      if (isFirstUser) {
+        // Migrate existing local configuration & accounts seamlessly into the first user profile
+        seedState = repository.currentState;
+      } else {
+        seedState = {
+          ...createDefaultAppState(),
+          commands: commandRegistry.createDefaultCommands(),
+        };
+      }
+
+      const { user, token, state } = await userAuthStore.register({
+        username: parsed.data.username,
+        password: parsed.data.password,
+        email: parsed.data.email || undefined,
+        initialState: seedState,
+      });
+
+      if (isFirstUser) {
+        await userAuthStore.captureActiveTokensForUser(
+          user.id,
+          state.accounts.map((a) => a.id),
+        );
+      }
+
+      activeUserId = user.id;
+      await repository.saveState(state);
+      await repository.mergeDefaultCommands(commandRegistry.createDefaultCommands());
+      await engineManager.syncWithState({ forceAll: true });
+
+      liveLogStore.append({
+        level: 'success',
+        source: 'auth',
+        message: `Usuario "${user.username}" registrado y sesión JWT iniciada.`,
+      });
+
+      await broadcastStateUpdate();
+      const envelope = await buildStateEnvelope();
+      return reply.code(201).send({
+        ok: true,
+        token,
+        user,
+        ...envelope,
+      });
+    } catch (err) {
+      return reply.code(409).send({
+        error: err instanceof Error ? err.message : 'Error registrando usuario',
+      });
+    }
+  });
+
+  app.post('/api/auth/login', async (request, reply) => {
+    const parsed = AuthLoginPayloadSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: 'Credenciales inválidas',
+        details: parsed.error.message,
+      });
+    }
+
+    try {
+      const { user, token, state } = await userAuthStore.login({
+        username: parsed.data.username,
+        password: parsed.data.password,
+      });
+
+      activeUserId = user.id;
+      await repository.saveState(state);
+      await repository.mergeDefaultCommands(commandRegistry.createDefaultCommands());
+      await userAuthStore.syncUserTokensToActiveStore(
+        user.id,
+        state.accounts.map((a) => a.id),
+      );
+      await engineManager.syncWithState({ forceAll: true });
+
+      liveLogStore.append({
+        level: 'info',
+        source: 'auth',
+        message: `Sesión iniciada como "${user.username}". Perfil y cuentas restaurados.`,
+      });
+
+      const scheduleSnapshot = scheduleStateStore.getSnapshot();
+      broadcastJson(wss, {
+        type: 'schedule:update',
+        schedule: scheduleSnapshot,
+        nextRunTimestamps: scheduleSnapshot,
+      });
+      await broadcastStateUpdate();
+      const envelope = await buildStateEnvelope();
+      return {
+        ok: true,
+        token,
+        user,
+        ...envelope,
+      };
+    } catch (err) {
+      return reply.code(401).send({
+        error: err instanceof Error ? err.message : 'Usuario o contraseña incorrectos',
+      });
+    }
+  });
+
+  app.post('/api/auth/logout', async () => {
+    activeUserId = null;
+    return { ok: true };
   });
 
   app.get('/api/state', async () => {
@@ -253,12 +632,24 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
   // --- Service Control & Dry-Run ---
 
   app.post('/api/service/start', async () => {
+    if (repository.currentState.serviceAutoStart !== true) {
+      await repository.updateState((state) => ({
+        ...state,
+        serviceAutoStart: true,
+      }));
+    }
     await engineManager.startService();
     await broadcastStateUpdate();
     return buildStateEnvelope();
   });
 
   app.post('/api/service/stop', async () => {
+    if (repository.currentState.serviceAutoStart !== false) {
+      await repository.updateState((state) => ({
+        ...state,
+        serviceAutoStart: false,
+      }));
+    }
     await engineManager.stopService();
     await broadcastStateUpdate();
     return buildStateEnvelope();
@@ -355,6 +746,9 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
 
   app.delete<{ Params: { id: string } }>('/api/accounts/:id', async (request) => {
     await repository.deleteAccount(request.params.id);
+    if (activeUserId) {
+      await userAuthStore.deleteUserAccountToken(activeUserId, request.params.id);
+    }
     await engineManager.syncWithState();
     await broadcastStateUpdate();
     return { ok: true, id: request.params.id };
@@ -379,6 +773,9 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
 
   app.delete<{ Params: { id: string } }>('/api/accounts/:id/token', async (request) => {
     const deleted = await repository.deleteAccountToken(request.params.id);
+    if (activeUserId) {
+      await userAuthStore.deleteUserAccountToken(activeUserId, request.params.id);
+    }
     liveLogStore.append({
       level: 'warn',
       source: 'security',
@@ -524,6 +921,87 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
   app.get('/api/commands/defaults', async () => {
     return {
       commands: commandRegistry.createDefaultCommands(),
+    };
+  });
+
+  app.post('/api/commands/toggle-bot', async (request, reply) => {
+    const parsed = ToggleBotPayloadSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: 'Invalid toggle-bot payload',
+        details: parsed.error.message,
+      });
+    }
+
+    const normalizedTarget = normalizeBotTarget(parsed.data.botTarget);
+    const targetLower = normalizedTarget.toLowerCase();
+    const { enabled } = parsed.data;
+    const affectedCommandIds: string[] = [];
+
+    await repository.updateState((state) => {
+      const matchedGlobalIds = new Set<string>();
+
+      for (const cmd of state.commands) {
+        const cmdTarget = inferBotTarget(cmd);
+        cmd.botTarget = cmdTarget;
+        if (cmdTarget.toLowerCase() === targetLower) {
+          cmd.enabled = enabled;
+          matchedGlobalIds.add(cmd.id);
+          affectedCommandIds.push(cmd.id);
+        }
+      }
+
+      for (const acc of state.accounts) {
+        for (const customCmd of acc.customCommands) {
+          const customTarget = inferBotTarget(customCmd);
+          customCmd.botTarget = customTarget;
+          if (customTarget.toLowerCase() === targetLower) {
+            customCmd.enabled = enabled;
+          }
+        }
+
+        for (const cmdId of matchedGlobalIds) {
+          const override = acc.commandOverrides[cmdId];
+          if (override && override.enabled !== undefined) {
+            override.enabled = enabled;
+          }
+        }
+      }
+
+      return state;
+    });
+
+    await engineManager.recalculateBotTargetDueTimes(normalizedTarget);
+
+    liveLogStore.append({
+      level: enabled ? 'success' : 'warn',
+      source: 'commands',
+      message: `Interruptor Maestro ${normalizedTarget.toUpperCase()} ${
+        enabled ? 'ACTIVADO' : 'DESACTIVADO'
+      } (${affectedCommandIds.length} comandos afectados).`,
+      metadata: {
+        botTarget: normalizedTarget,
+        enabled,
+        affectedCommandIds,
+      },
+    });
+
+    const scheduleSnapshot = scheduleStateStore.getSnapshot();
+    broadcastJson(wss, {
+      type: 'schedule:update',
+      schedule: scheduleSnapshot,
+      nextRunTimestamps: scheduleSnapshot,
+    });
+    await broadcastStateUpdate();
+
+    const envelope = await buildStateEnvelope();
+    return {
+      ok: true,
+      botTarget: normalizedTarget,
+      enabled,
+      updatedCount: affectedCommandIds.length,
+      affectedCommandIds,
+      ...envelope,
     };
   });
 
@@ -748,6 +1226,453 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
     return { ok: true };
   });
 
+  // --- Presets by Base62 Short Code (strictly without Discord tokens) ---
+
+  app.post('/api/presets/share', async (request, reply) => {
+    const parsed = PresetSharePayloadSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: 'Invalid preset share payload',
+        details: parsed.error.message,
+      });
+    }
+
+    const currentUser = activeUserId ? userAuthStore.getUserById(activeUserId) : null;
+    const preset = await presetStore.sharePreset(repository.currentState, {
+      name: parsed.data?.name,
+      createdByUserId: currentUser?.id,
+      createdByUsername: currentUser?.username,
+    });
+
+    liveLogStore.append({
+      level: 'success',
+      source: 'presets',
+      message: `Configuración compartida con código corto "${preset.code}" (sin tokens).`,
+      metadata: { code: preset.code, createdBy: currentUser?.username ?? 'local' },
+    });
+
+    return reply.code(201).send({
+      ok: true,
+      code: preset.code,
+      preset: {
+        code: preset.code,
+        name: preset.name,
+        createdAt: preset.createdAt,
+        createdByUsername: preset.createdByUsername,
+        includesSecrets: false,
+        commandCount: preset.config.commands.length,
+      },
+    });
+  });
+
+  app.get<{ Params: { code: string } }>('/api/presets/:code', async (request, reply) => {
+    const preset = presetStore.getPreset(request.params.code);
+    if (!preset) {
+      return reply.code(404).send({ error: `Preset "${request.params.code}" no encontrado` });
+    }
+    return {
+      ok: true,
+      preset: {
+        code: preset.code,
+        name: preset.name,
+        createdAt: preset.createdAt,
+        createdByUsername: preset.createdByUsername,
+        includesSecrets: false,
+        commandCount: preset.config.commands.length,
+      },
+    };
+  });
+
+  app.post('/api/presets/import', async (request, reply) => {
+    const parsed = PresetImportPayloadSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: 'Código de preset inválido',
+        details: parsed.error.message,
+      });
+    }
+
+    const preset = presetStore.getPreset(parsed.data.code);
+    if (!preset) {
+      return reply.code(404).send({
+        error: `No se encontró ningún preset con el código "${parsed.data.code}"`,
+      });
+    }
+
+    const nextState = applyPresetConfigToState(repository.currentState, preset.config);
+    await repository.saveState(nextState);
+    await persistActiveUserState();
+    await engineManager.syncWithState({ forceAll: true });
+
+    liveLogStore.append({
+      level: 'success',
+      source: 'presets',
+      message: `Preset "${preset.code}" aplicado al perfil actual y temporizadores recalculados.`,
+      metadata: { code: preset.code, commandCount: preset.config.commands.length },
+    });
+
+    const scheduleSnapshot = scheduleStateStore.getSnapshot();
+    broadcastJson(wss, {
+      type: 'schedule:update',
+      schedule: scheduleSnapshot,
+      nextRunTimestamps: scheduleSnapshot,
+    });
+    await broadcastStateUpdate();
+
+    const envelope = await buildStateEnvelope();
+    return {
+      ok: true,
+      code: preset.code,
+      preset: {
+        code: preset.code,
+        name: preset.name,
+        createdAt: preset.createdAt,
+        createdByUsername: preset.createdByUsername,
+        includesSecrets: false,
+      },
+      ...envelope,
+    };
+  });
+
+  // --- Editable Minigames / Trivia DB (`minigames-db.json`) & Live Learning ---
+
+  app.get('/api/minigames/dictionary', async () => {
+    return {
+      dictionary: minigameDictionaryStore.getAll(),
+      filePath: minigameDictionaryStore.filePath,
+    };
+  });
+
+  app.post('/api/minigames/dictionary', async (request, reply) => {
+    const parsed = MinigameDictionaryUpsertSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: 'Par pregunta/respuesta inválido',
+        details: parsed.error.message,
+      });
+    }
+    const updated = await minigameDictionaryStore.upsertEntry(
+      parsed.data.type as MinigameType,
+      parsed.data.question,
+      parsed.data.answer,
+      parsed.data.previousQuestion,
+    );
+    liveLogStore.append({
+      level: 'success',
+      source: 'minigames',
+      message: `Diccionario (${parsed.data.type}) actualizado: "${parsed.data.question.slice(0, 60)}" -> "${parsed.data.answer}".`,
+    });
+    return reply.code(201).send({ ok: true, dictionary: updated });
+  });
+
+  app.delete('/api/minigames/dictionary', async (request, reply) => {
+    const parsed = MinigameDictionaryDeleteSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: 'Solicitud inválida para eliminar entrada del diccionario',
+        details: parsed.error.message,
+      });
+    }
+    const updated = await minigameDictionaryStore.deleteEntry(
+      parsed.data.type as MinigameType,
+      parsed.data.question,
+    );
+    return { ok: true, dictionary: updated };
+  });
+
+  app.get('/api/minigames/pending', async () => {
+    return {
+      pending: engineManager.minigameResponder.getPendingUnknownQuestions(),
+    };
+  });
+
+  app.post('/api/minigames/learn-and-reply', async (request, reply) => {
+    const parsed = MinigameLearnAndReplySchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: 'Datos inválidos para aprender y responder',
+        details: parsed.error.message,
+      });
+    }
+
+    const { id, category, questionText, answer, accountId, channelId, messageId } = parsed.data;
+
+    try {
+      const sentMessage = await engineManager.sendAccountMessage(accountId, answer, channelId);
+      const updatedDict = await minigameDictionaryStore.upsertEntry(
+        category,
+        questionText,
+        answer,
+      );
+      engineManager.minigameResponder.resolvePendingQuestion({
+        id,
+        category,
+        questionText,
+        messageId,
+      });
+
+      liveLogStore.append({
+        level: 'success',
+        source: 'minigames',
+        accountId,
+        message: `[Aprendizaje:${category}] Enviado "${answer}" y guardado "${questionText.slice(0, 60)}" en minigames-db.json.`,
+        metadata: { category, questionText, answer, channelId },
+      });
+
+      broadcastJson(wss, {
+        type: 'minigame:question_learned',
+        id: id ?? null,
+        category,
+        questionText,
+        answer,
+        messageId: messageId ?? null,
+      });
+
+      return {
+        ok: true,
+        category,
+        questionText,
+        answer,
+        dryRun: repository.currentState.dryRun,
+        sentMessage,
+        entries: updatedDict[category],
+        dictionary: updatedDict,
+      };
+    } catch (err) {
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : 'Error enviando respuesta de aprendizaje',
+      });
+    }
+  });
+
+  app.get<{ Params: { category: string } }>('/api/minigames/:category', async (request, reply) => {
+    const parsedCat = MinigameTypeSchema.safeParse(request.params.category);
+    if (!parsedCat.success) {
+      return reply.code(400).send({
+        error: 'Categoría inválida. Usa: trivia, emoji, pelicula o anime.',
+      });
+    }
+    const entries = minigameDictionaryStore.getCategory(parsedCat.data);
+    return {
+      category: parsedCat.data,
+      entries,
+      count: Object.keys(entries).length,
+    };
+  });
+
+  app.post<{ Params: { category: string } }>('/api/minigames/:category', async (request, reply) => {
+    const parsedCat = MinigameTypeSchema.safeParse(request.params.category);
+    if (!parsedCat.success) {
+      return reply.code(400).send({
+        error: 'Categoría inválida. Usa: trivia, emoji, pelicula o anime.',
+      });
+    }
+    const parsedBody = MinigameCategoryUpsertSchema.safeParse(request.body);
+    if (!parsedBody.success) {
+      return reply.code(400).send({
+        error: 'Pregunta y respuesta inválidas',
+        details: parsedBody.error.message,
+      });
+    }
+    const updated = await minigameDictionaryStore.upsertEntry(
+      parsedCat.data,
+      parsedBody.data.question,
+      parsedBody.data.answer,
+      parsedBody.data.previousQuestion,
+    );
+    return reply.code(201).send({
+      ok: true,
+      category: parsedCat.data,
+      entries: updated[parsedCat.data],
+      dictionary: updated,
+    });
+  });
+
+  app.delete<{ Params: { category: string } }>(
+    '/api/minigames/:category',
+    async (request, reply) => {
+      const parsedCat = MinigameTypeSchema.safeParse(request.params.category);
+      if (!parsedCat.success) {
+        return reply.code(400).send({
+          error: 'Categoría inválida. Usa: trivia, emoji, pelicula o anime.',
+        });
+      }
+      const parsedBody = MinigameCategoryDeleteSchema.safeParse(request.body);
+      if (!parsedBody.success) {
+        return reply.code(400).send({
+          error: 'Debes indicar la pregunta a eliminar',
+          details: parsedBody.error.message,
+        });
+      }
+      const updated = await minigameDictionaryStore.deleteEntry(
+        parsedCat.data,
+        parsedBody.data.question,
+      );
+      return {
+        ok: true,
+        category: parsedCat.data,
+        entries: updated[parsedCat.data],
+        dictionary: updated,
+      };
+    },
+  );
+
+  // --- Admin Monitoring & Documentation Endpoints (strictly role === "admin") ---
+
+  function buildAdminOverview() {
+    const generatedAt = new Date().toISOString();
+    const state = repository.currentState;
+    const engineStatuses = engineManager.getAccountStatuses();
+    const statusByAccountId = new Map(engineStatuses.map((s) => [s.accountId, s]));
+
+    const users = userAuthStore.listUsersForAdmin().map((u) => ({
+      id: u.id,
+      username: u.username,
+      email: u.email,
+      role: u.role,
+      createdAt: u.createdAt,
+      lastActivityAt: u.lastActivityAt,
+      totalDiscordAccounts: u.totalDiscordAccounts,
+      activeDiscordAccounts: u.activeDiscordAccounts,
+      gatewayStates: u.accounts.map((acc) => {
+        const live = statusByAccountId.get(acc.id);
+        return {
+          accountId: acc.id,
+          alias: acc.alias,
+          enabled: acc.enabled,
+          pausedByCaptcha: live?.pausedByCaptcha ?? acc.pausedByCaptcha,
+          running: live?.running ?? false,
+          connectionState: live?.connectionState ?? 'IDLE',
+        };
+      }),
+    }));
+
+    const commandAudit: Array<{
+      accountId: string;
+      accountAlias: string;
+      commandId: string;
+      commandName: string;
+      commandText: string;
+      botTarget: string;
+      enabled: boolean;
+      intervalSec: number;
+      lastExecutedAt: number | null;
+      nextRunAt: number | null;
+      successCount: number;
+      failureCount: number;
+      buttonsConfirmedCount: number;
+      lastStatus: string | null;
+      lastReason: string | null;
+    }> = [];
+
+    for (const acc of state.accounts) {
+      const effectiveCommands = [...state.commands, ...acc.customCommands];
+      for (const cmd of effectiveCommands) {
+        const resolved = resolveAccountCommand(acc, cmd);
+        const audit = scheduleStateStore.getAuditEntry(acc.id, cmd.id);
+        const nextRunAt = scheduleStateStore.getNextRun(acc.id, cmd.id) ?? audit?.nextRunAt ?? null;
+        if (!resolved.enabled && !audit) continue;
+        commandAudit.push({
+          accountId: acc.id,
+          accountAlias: acc.alias,
+          commandId: cmd.id,
+          commandName: cmd.name,
+          commandText: resolved.commandText,
+          botTarget: inferBotTarget(cmd),
+          enabled: resolved.enabled,
+          intervalSec: resolved.intervalSec,
+          lastExecutedAt: audit?.lastExecutedAt ?? null,
+          nextRunAt,
+          successCount: audit?.successCount ?? 0,
+          failureCount: audit?.failureCount ?? 0,
+          buttonsConfirmedCount: audit?.buttonsConfirmedCount ?? 0,
+          lastStatus: audit?.lastStatus ?? null,
+          lastReason: audit?.lastReason ?? null,
+        });
+      }
+    }
+
+    const totalSuccess = commandAudit.reduce((sum, item) => sum + item.successCount, 0);
+    const totalFailures = commandAudit.reduce((sum, item) => sum + item.failureCount, 0);
+    const totalButtonsConfirmed = commandAudit.reduce(
+      (sum, item) => sum + item.buttonsConfirmedCount,
+      0,
+    );
+
+    return {
+      generatedAt,
+      serviceRunning: engineManager.isRunning(),
+      dryRun: state.dryRun,
+      users,
+      commandAudit,
+      metrics: {
+        totalUsers: users.length,
+        totalDiscordAccounts: users.reduce((sum, u) => sum + u.totalDiscordAccounts, 0),
+        activeDiscordAccounts: users.reduce((sum, u) => sum + u.activeDiscordAccounts, 0),
+        totalCommandsTracked: commandAudit.length,
+        totalCommandsExecuted: totalSuccess + totalFailures,
+        totalSuccess,
+        totalFailures,
+        totalButtonsConfirmed,
+        diagnosticIncidents: diagnosticEngine.size,
+      },
+    };
+  }
+
+  function buildAdminMarkdownReport(overview: ReturnType<typeof buildAdminOverview>): string {
+    const lines: string[] = [
+      '# Farmea — Reporte Operativo de Administrador',
+      '',
+      `- Generado: ${overview.generatedAt}`,
+      `- Servicio: ${overview.serviceRunning ? 'EN EJECUCIÓN' : 'DETENIDO'} (dryRun=${overview.dryRun})`,
+      `- Usuarios registrados: ${overview.metrics.totalUsers} | Cuentas Discord activas: ${overview.metrics.activeDiscordAccounts}/${overview.metrics.totalDiscordAccounts}`,
+      `- Ejecuciones totales: ${overview.metrics.totalCommandsExecuted} (Éxitos: ${overview.metrics.totalSuccess}, Fallos: ${overview.metrics.totalFailures})`,
+      `- Botones confirmados: ${overview.metrics.totalButtonsConfirmed} | Incidentes Terminal 3: ${overview.metrics.diagnosticIncidents}`,
+      '',
+      '## Usuarios y Cuentas Discord (sin tokens)',
+      '| Usuario | Rol | Cuentas Activas | Última actividad |',
+      '| --- | --- | ---: | --- |',
+    ];
+
+    for (const u of overview.users) {
+      lines.push(
+        `| ${u.username} | \`${u.role}\` | ${u.activeDiscordAccounts}/${u.totalDiscordAccounts} | ${u.lastActivityAt} |`,
+      );
+    }
+
+    lines.push(
+      '',
+      '## Auditoría de Comandos',
+      '| Cuenta | Comando | Bot | Intervalo | Última ejecución | Próxima ejecución | Éxitos/Fallos | Botones OK |',
+      '| --- | --- | --- | ---: | --- | --- | ---: | ---: |',
+    );
+
+    for (const row of overview.commandAudit) {
+      const lastExec = row.lastExecutedAt ? new Date(row.lastExecutedAt).toISOString() : '—';
+      const nextExec = row.nextRunAt ? new Date(row.nextRunAt).toISOString() : '—';
+      lines.push(
+        `| ${row.accountAlias} | \`${row.commandText}\` (${row.commandId}) | ${row.botTarget} | ${row.intervalSec}s | ${lastExec} | ${nextExec} | ${row.successCount}/${row.failureCount} | ${row.buttonsConfirmedCount} |`,
+      );
+    }
+
+    return lines.join('\n');
+  }
+
+  app.get('/api/admin/overview', async () => {
+    return buildAdminOverview();
+  });
+
+  app.get('/api/admin/report', async () => {
+    const overview = buildAdminOverview();
+    return {
+      generatedAt: overview.generatedAt,
+      json: overview,
+      markdown: buildAdminMarkdownReport(overview),
+    };
+  });
+
+  // --- Backup export / import ---
+
   app.get('/api/backup/export', async () => {
     return repository.exportBackup();
   });
@@ -774,7 +1699,10 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
   // --- Static Frontend Serving in Production ---
 
   const shouldServeStatic =
-    deps.serveFrontendStatic ?? process.env.NODE_ENV === 'production';
+    deps.serveFrontendStatic ??
+    (process.env.NODE_ENV === 'production' ||
+      process.env.SERVE_FRONTEND === 'true' ||
+      Boolean(process.env.RENDER));
 
   if (shouldServeStatic) {
     const currentDir = path.dirname(fileURLToPath(import.meta.url));
@@ -788,7 +1716,11 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
       });
 
       app.setNotFoundHandler((request, reply) => {
-        if (request.url.startsWith('/api/') || request.url.startsWith('/ws')) {
+        if (
+          request.url === '/health' ||
+          request.url.startsWith('/api/') ||
+          request.url.startsWith('/ws')
+        ) {
           return reply.code(404).send({ error: 'Not Found' });
         }
         return reply.sendFile('index.html');

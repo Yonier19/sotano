@@ -71,7 +71,7 @@ export function SettingsPage({ settings }: SettingsPageProps) {
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = url;
-      anchor.download = `sotano-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      anchor.download = `farmea-backup-${new Date().toISOString().slice(0, 10)}.json`;
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
@@ -123,7 +123,7 @@ export function SettingsPage({ settings }: SettingsPageProps) {
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
-            <Bot className="h-4 w-4 text-indigo-400" />
+            <Bot className="h-4 w-4 text-[#FF477E]" />
             Bots objetivo y prefijos
           </CardTitle>
           <CardDescription>
@@ -256,12 +256,12 @@ export function SettingsPage({ settings }: SettingsPageProps) {
           <Separator />
 
           <div className="space-y-3">
-            <div className="flex items-center justify-between gap-3 rounded-lg border border-white/5 bg-[#18181B] px-3.5 py-2.5">
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#120E21] px-3.5 py-2.5">
               <div className="flex items-center gap-2.5">
-                <Volume2 className="h-4 w-4 text-indigo-400" />
+                <Volume2 className="h-4 w-4 text-[#FF477E]" />
                 <div>
-                  <p className="text-xs font-medium text-zinc-100">Sonido de alerta de captcha</p>
-                  <p className="text-[11px] text-zinc-400">
+                  <p className="text-xs font-medium text-[#F4F0FF]">Sonido de alerta de captcha</p>
+                  <p className="text-[11px] text-[#A699C9]">
                     Reproduce un tono breve cuando se pausa una cuenta.
                   </p>
                 </div>
@@ -272,14 +272,14 @@ export function SettingsPage({ settings }: SettingsPageProps) {
               />
             </div>
 
-            <div className="flex items-center justify-between gap-3 rounded-lg border border-white/5 bg-[#18181B] px-3.5 py-2.5">
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#120E21] px-3.5 py-2.5">
               <div className="flex items-center gap-2.5">
-                <Bell className="h-4 w-4 text-amber-400" />
+                <Bell className="h-4 w-4 text-[#00F5D4]" />
                 <div>
-                  <p className="text-xs font-medium text-zinc-100">
+                  <p className="text-xs font-medium text-[#F4F0FF]">
                     Notificaciones del navegador
                   </p>
-                  <p className="text-[11px] text-zinc-400">
+                  <p className="text-[11px] text-[#A699C9]">
                     Notifica en escritorio aunque la pestaña esté en segundo plano.
                   </p>
                 </div>

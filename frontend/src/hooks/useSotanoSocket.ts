@@ -8,6 +8,8 @@ import type {
   CasinoSessionSummary,
   ConsoleLog,
   DiagnosticIncident,
+  MinigameType,
+  PendingMinigameQuestion,
   PublicAccount,
   ScheduleSnapshot,
   SotanoBalancesMap,
@@ -28,6 +30,7 @@ type WsMessage =
       schedule?: ScheduleSnapshot;
       nextRunTimestamps?: ScheduleSnapshot;
       diagnostics?: { incidents: DiagnosticIncident[]; terminal3: string };
+      pendingMinigameQuestions?: PendingMinigameQuestion[];
     } & StateEnvelope)
   | ({ type: 'state:update' } & StateEnvelope)
   | { type: 'log'; entry: ConsoleLog }
@@ -40,7 +43,16 @@ type WsMessage =
   | { type: 'captcha:alert'; alert: CaptchaAlert }
   | { type: 'diagnostic:update'; incidents: DiagnosticIncident[]; terminal3: string }
   | { type: 'casino:stats'; casinoStats: CasinoSessionSummary }
-  | { type: 'sotano:balance'; sotanoBalances: SotanoBalancesMap };
+  | { type: 'sotano:balance'; sotanoBalances: SotanoBalancesMap }
+  | { type: 'minigame:unknown_question'; question: PendingMinigameQuestion }
+  | {
+      type: 'minigame:question_learned';
+      id: string | null;
+      category: MinigameType;
+      questionText: string;
+      answer: string;
+      messageId: string | null;
+    };
 
 function playCaptchaAlertBeep(): void {
   try {
@@ -68,7 +80,7 @@ function playCaptchaAlertBeep(): void {
 function showCaptchaBrowserNotification(alert: CaptchaAlert): void {
   try {
     if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-      new Notification(`Sótano — Captcha detectado (${alert.alias})`, {
+      new Notification(`Farmea — Captcha detectado (${alert.alias})`, {
         body: alert.excerpt || 'La cuenta ha sido pausada automáticamente.',
       });
     }
@@ -112,11 +124,13 @@ export interface SotanoSocketState {
   sotanoBalances: SotanoBalancesMap;
   sessionHistory: SessionChartPoint[];
   captchaAlerts: CaptchaAlert[];
+  pendingMinigameQuestions: PendingMinigameQuestion[];
   dismissCaptchaAlert: (accountId: string) => void;
+  dismissPendingMinigameQuestion: (id: string) => void;
   refreshState: () => Promise<void>;
 }
 
-export function useSotanoSocket(): SotanoSocketState {
+export function useSotanoSocket(authToken: string | null): SotanoSocketState {
   const [connected, setConnected] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const [state, setState] = useState<AppState | null>(null);
@@ -135,6 +149,9 @@ export function useSotanoSocket(): SotanoSocketState {
   const [sotanoBalances, setSotanoBalances] = useState<SotanoBalancesMap>({});
   const [sessionHistory, setSessionHistory] = useState<SessionChartPoint[]>([]);
   const [captchaAlerts, setCaptchaAlerts] = useState<CaptchaAlert[]>([]);
+  const [pendingMinigameQuestions, setPendingMinigameQuestions] = useState<
+    PendingMinigameQuestion[]
+  >([]);
 
   const stateRef = useRef<AppState | null>(null);
   stateRef.current = state;
@@ -212,16 +229,31 @@ export function useSotanoSocket(): SotanoSocketState {
   }, []);
 
   const refreshState = useCallback(async () => {
+    if (!authToken) return;
     const env = await sotanoApi.getState();
     applyEnvelope(env);
-  }, [applyEnvelope]);
+  }, [applyEnvelope, authToken]);
 
   const dismissCaptchaAlert = useCallback((accountId: string) => {
     setCaptchaAlerts((prev) => prev.filter((item) => item.accountId !== accountId));
     toast.dismiss(`captcha-${accountId}`);
   }, []);
 
+  const dismissPendingMinigameQuestion = useCallback((id: string) => {
+    setPendingMinigameQuestions((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
   useEffect(() => {
+    if (!authToken) {
+      setConnected(false);
+      setReconnecting(false);
+      setState(null);
+      setAccounts([]);
+      setLogs([]);
+      setNextRunTimestamps({});
+      setPendingMinigameQuestions([]);
+      return;
+    }
     let active = true;
     void sotanoApi
       .getState()
@@ -232,9 +264,16 @@ export function useSotanoSocket(): SotanoSocketState {
     return () => {
       active = false;
     };
-  }, [applyEnvelope]);
+  }, [applyEnvelope, authToken]);
 
   useEffect(() => {
+    // Strictly block WebSocket connection until authenticated with a valid JWT
+    if (!authToken) {
+      setConnected(false);
+      setReconnecting(false);
+      return;
+    }
+
     let disposed = false;
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
@@ -243,7 +282,7 @@ export function useSotanoSocket(): SotanoSocketState {
     const connect = () => {
       if (disposed) return;
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = `${protocol}//${window.location.host}/ws`;
+      const url = `${protocol}//${window.location.host}/ws?token=${encodeURIComponent(authToken)}`;
 
       try {
         ws = new WebSocket(url);
@@ -274,6 +313,9 @@ export function useSotanoSocket(): SotanoSocketState {
             if (payload.diagnostics) {
               setIncidents(payload.diagnostics.incidents);
               setTerminal3(payload.diagnostics.terminal3);
+            }
+            if (Array.isArray(payload.pendingMinigameQuestions)) {
+              setPendingMinigameQuestions(payload.pendingMinigameQuestions);
             }
             const hasInitialData =
               (payload.casinoStats?.gamesPlayed ?? 0) > 0 ||
@@ -309,6 +351,25 @@ export function useSotanoSocket(): SotanoSocketState {
             const nextTotal = sumTotalBalances(payload.sotanoBalances);
             latestTotalBalanceRef.current = nextTotal;
             pushHistoryPoint(latestCasinoNetRef.current, nextTotal);
+          } else if (payload.type === 'minigame:unknown_question') {
+            const q = payload.question;
+            setPendingMinigameQuestions((prev) => [
+              q,
+              ...prev.filter((item) => item.id !== q.id && item.messageId !== q.messageId),
+            ]);
+            toast.info(`Pregunta nueva (${q.category.toUpperCase()})`, {
+              description: `${q.questionText.slice(0, 120)} — Respóndela en Comandos → Minijuegos para enviarla y aprenderla.`,
+              duration: 12_000,
+            });
+          } else if (payload.type === 'minigame:question_learned') {
+            setPendingMinigameQuestions((prev) =>
+              prev.filter(
+                (item) =>
+                  item.id !== payload.id &&
+                  item.messageId !== payload.messageId &&
+                  item.questionText.toLowerCase() !== payload.questionText.toLowerCase(),
+              ),
+            );
           } else if (payload.type === 'captcha:alert') {
             const alert = payload.alert;
             setCaptchaAlerts((prev) => [
@@ -407,7 +468,7 @@ export function useSotanoSocket(): SotanoSocketState {
       }
       ws?.close();
     };
-  }, [applyEnvelope, pushHistoryPoint]);
+  }, [applyEnvelope, pushHistoryPoint, authToken]);
 
   return {
     connected,
@@ -426,7 +487,9 @@ export function useSotanoSocket(): SotanoSocketState {
     sotanoBalances,
     sessionHistory,
     captchaAlerts,
+    pendingMinigameQuestions,
     dismissCaptchaAlert,
+    dismissPendingMinigameQuestion,
     refreshState,
   };
 }

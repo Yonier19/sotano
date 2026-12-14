@@ -9,8 +9,12 @@ import { EngineManager } from './network/engineManager.js';
 import { createServer } from './server.js';
 
 const PORT = Number(process.env.PORT ?? 3001);
-const HOST = process.env.HOST ?? '127.0.0.1';
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const HOST =
+  process.env.HOST ??
+  (process.env.RENDER || process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
+const DATA_DIR = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : path.resolve(process.cwd(), 'data');
 
 async function main(): Promise<void> {
   const secretStore = new FileSecureStorage({
@@ -31,7 +35,9 @@ async function main(): Promise<void> {
   await repository.mergeDefaultCommands(commandRegistry.createDefaultCommands());
 
   const liveLogStore = new LiveLogStore();
-  const scheduleStateStore = new ScheduleStateStore();
+  const scheduleStateStore = new ScheduleStateStore({
+    filePath: path.join(DATA_DIR, 'schedule-state.json'),
+  });
   const diagnosticEngine = new DiagnosticEngine();
 
   const engineManager = new EngineManager({
@@ -57,13 +63,21 @@ async function main(): Promise<void> {
   liveLogStore.append({
     level: 'info',
     source: 'system',
-    message: `Sótano backend iniciado en http://${HOST}:${PORT}`,
+    message: `Farmea backend iniciado en http://${HOST}:${PORT}`,
   });
 
-  console.log(`[sotano-backend] Listening on http://${HOST}:${PORT} (WS: /ws)`);
+  console.log(`[farmea-backend] Listening on http://${HOST}:${PORT} (Health: /health | WS: /ws)`);
+
+  // Auto-start persisted active accounts 24/7 without requiring any browser client
+  const autoStart = await engineManager.autoStartIfPersistedActive();
+  if (autoStart.started) {
+    console.log(
+      `[farmea-backend] Auto-started 24/7 headless engine for ${autoStart.activeAccounts} active account(s).`,
+    );
+  }
 }
 
 main().catch((err) => {
-  console.error('[sotano-backend] Fatal startup error:', err);
+  console.error('[farmea-backend] Fatal startup error:', err);
   process.exit(1);
 });

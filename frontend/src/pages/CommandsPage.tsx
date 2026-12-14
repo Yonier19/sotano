@@ -1,17 +1,24 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  BookOpen,
   Bot,
+  Check,
   Clock,
   Coins,
+  Copy,
   Cpu,
   Dices,
+  Download,
   Edit3,
+  Gamepad2,
   HeartPulse,
   Link2,
   Play,
   Plus,
+  Power,
   RotateCcw,
   Save,
+  Share2,
   ShoppingBag,
   Sparkles,
   Trash2,
@@ -22,6 +29,7 @@ import {
 import { toast } from 'sonner';
 import { sotanoApi } from '../api';
 import { CasinoSection } from '../components/CasinoSection';
+import { MinigamesSection } from '../components/MinigamesSection';
 import { SotanoEconomySection } from '../components/SotanoEconomySection';
 import { SotanoExtraSection } from '../components/SotanoExtraSection';
 import { Badge } from '../components/ui/badge';
@@ -54,6 +62,9 @@ import type {
   BotCommand,
   ExtraLifeConfig,
   GolemConfig,
+  MinigameDictionary,
+  MinigameType,
+  PendingMinigameQuestion,
   PublicAccount,
   ScheduleSnapshot,
 } from '../types';
@@ -76,6 +87,31 @@ const SOTANO_EXTRA_IDS = new Set([
   'sotano-puertas',
   'sotano-supervivencia',
 ]);
+const MINIGAME_IDS = new Set([
+  'sotano-trivia',
+  'sotano-emoji',
+  'sotano-pelicula',
+  'sotano-anime',
+]);
+
+function resolveBotTarget(cmd: BotCommand): 'Nekotina' | 'Sotano' {
+  if (cmd.botTarget) {
+    const lower = cmd.botTarget.trim().toLowerCase();
+    if (lower === 'sotano' || lower === 'sótano') return 'Sotano';
+    if (lower === 'nekotina') return 'Nekotina';
+  }
+  if (
+    cmd.commandText.trim().startsWith('*') ||
+    cmd.id.toLowerCase().startsWith('sotano-') ||
+    CASINO_IDS.has(cmd.id) ||
+    ECONOMY_IDS.has(cmd.id) ||
+    SOTANO_EXTRA_IDS.has(cmd.id) ||
+    MINIGAME_IDS.has(cmd.id)
+  ) {
+    return 'Sotano';
+  }
+  return 'Nekotina';
+}
 
 const NEKOTINA_COMMAND_BADGES: Record<string, string> = {
   'neko-buff-check': 'Potenciadores',
@@ -104,6 +140,8 @@ interface CommandsPageProps {
   nextRunTimestamps: ScheduleSnapshot;
   selectedAccountId: string | null;
   onSelectAccountId: (id: string | null) => void;
+  pendingMinigameQuestions: PendingMinigameQuestion[];
+  onDismissPendingMinigameQuestion: (id: string) => void;
 }
 
 type EditorMode = 'global' | 'override' | 'custom';
@@ -173,6 +211,8 @@ export function CommandsPage({
   nextRunTimestamps,
   selectedAccountId,
   onSelectAccountId,
+  pendingMinigameQuestions,
+  onDismissPendingMinigameQuestion,
 }: CommandsPageProps) {
   const [scope, setScope] = useState<'global' | 'account'>(selectedAccountId ? 'account' : 'global');
   const [categoryTab, setCategoryTab] = useState<string>('nekotina');
@@ -186,6 +226,22 @@ export function CommandsPage({
   const [extraLifeDraft, setExtraLifeDraft] = useState<ExtraLifeConfig | null>(null);
   const [savingFeature, setSavingFeature] = useState(false);
   const [runningCommandId, setRunningCommandId] = useState<string | null>(null);
+  const [togglingMasterBot, setTogglingMasterBot] = useState<string | null>(null);
+
+  // Short-code Presets state
+  const [sharingPreset, setSharingPreset] = useState(false);
+  const [lastSharedCode, setLastSharedCode] = useState<string | null>(null);
+  const [importCodeInput, setImportCodeInput] = useState('');
+  const [importingPreset, setImportingPreset] = useState(false);
+
+  // Editable Trivia / Minigames Dictionary Sheet state
+  const [dictSheetOpen, setDictSheetOpen] = useState(false);
+  const [dictionary, setDictionary] = useState<MinigameDictionary | null>(null);
+  const [dictCategory, setDictCategory] = useState<MinigameType>('trivia');
+  const [dictQuestion, setDictQuestion] = useState('');
+  const [dictAnswer, setDictAnswer] = useState('');
+  const [dictSearch, setDictSearch] = useState('');
+  const [savingDictEntry, setSavingDictEntry] = useState(false);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -211,6 +267,119 @@ export function CommandsPage({
       .catch(() => undefined);
   }, []);
 
+  const loadMinigameDictionary = async () => {
+    try {
+      const res = await sotanoApi.getMinigameDictionary();
+      setDictionary(res.dictionary);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Error cargando diccionario de Trivia');
+    }
+  };
+
+  useEffect(() => {
+    if (dictSheetOpen && !dictionary) {
+      void loadMinigameDictionary();
+    }
+  }, [dictSheetOpen, dictionary]);
+
+  const handleSharePreset = async () => {
+    setSharingPreset(true);
+    try {
+      const res = await sotanoApi.sharePreset();
+      setLastSharedCode(res.code);
+      let copied = false;
+      try {
+        await navigator.clipboard.writeText(res.code);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+      toast.success(
+        copied
+          ? `Código ${res.code} generado y copiado al portapapeles`
+          : `Código de preset generado: ${res.code}`,
+        {
+          description: 'Configuración compartida sin incluir tokens ni credenciales de Discord.',
+        },
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Error generando código de preset');
+    } finally {
+      setSharingPreset(false);
+    }
+  };
+
+  const handleImportPreset = async () => {
+    const code = importCodeInput.trim();
+    if (!code) {
+      toast.error('Ingresa un código corto de preset (ej. SOT-9X2P)');
+      return;
+    }
+    setImportingPreset(true);
+    try {
+      const res = await sotanoApi.importPreset(code);
+      setImportCodeInput('');
+      toast.success(`Preset ${res.code} importado correctamente`, {
+        description: 'Configuración aplicada y temporizadores recalculados al instante.',
+      });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Error importando preset');
+    } finally {
+      setImportingPreset(false);
+    }
+  };
+
+  const handleSaveDictionaryEntry = async () => {
+    const q = dictQuestion.trim();
+    const a = dictAnswer.trim();
+    if (!q || !a) {
+      toast.error('Ingresa tanto la pregunta/pista como la respuesta exacta');
+      return;
+    }
+    setSavingDictEntry(true);
+    try {
+      const res = await sotanoApi.upsertMinigameDictionaryEntry({
+        type: dictCategory,
+        question: q,
+        answer: a,
+      });
+      setDictionary(res.dictionary);
+      setDictQuestion('');
+      setDictAnswer('');
+      toast.success(`Guardado en minigame-answers.json (${dictCategory})`, {
+        description: `"${q.slice(0, 48)}" → ${a}`,
+      });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Error guardando en el diccionario');
+    } finally {
+      setSavingDictEntry(false);
+    }
+  };
+
+  const handleDeleteDictionaryEntry = async (questionKey: string) => {
+    try {
+      const res = await sotanoApi.deleteMinigameDictionaryEntry({
+        type: dictCategory,
+        question: questionKey,
+      });
+      setDictionary(res.dictionary);
+      toast.warning('Entrada eliminada del diccionario');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Error eliminando entrada');
+    }
+  };
+
+  const filteredDictionaryEntries = useMemo(() => {
+    if (!dictionary) return [];
+    const entries = Object.entries(dictionary[dictCategory] ?? {});
+    const q = dictSearch.trim().toLowerCase();
+    if (!q) return entries;
+    return entries.filter(
+      ([question, answer]) =>
+        question.toLowerCase().includes(q) || answer.toLowerCase().includes(q),
+    );
+  }, [dictionary, dictCategory, dictSearch]);
+
   const activeAccount = useMemo(() => {
     if (accounts.length === 0) return null;
     return accounts.find((a) => a.id === selectedAccountId) ?? accounts[0] ?? null;
@@ -220,10 +389,62 @@ export function CommandsPage({
   const nekotinaCommands = useMemo(
     () =>
       allCommands.filter(
-        (c) => !CASINO_IDS.has(c.id) && !ECONOMY_IDS.has(c.id) && !SOTANO_EXTRA_IDS.has(c.id),
+        (c) =>
+          !CASINO_IDS.has(c.id) &&
+          !ECONOMY_IDS.has(c.id) &&
+          !SOTANO_EXTRA_IDS.has(c.id) &&
+          !MINIGAME_IDS.has(c.id),
       ),
     [allCommands],
   );
+  const minigameCommands = useMemo(
+    () => allCommands.filter((c) => MINIGAME_IDS.has(c.id)),
+    [allCommands],
+  );
+
+  const botMasterStats = useMemo(() => {
+    const nekoList = allCommands.filter((c) => resolveBotTarget(c) === 'Nekotina');
+    const sotanoList = allCommands.filter((c) => resolveBotTarget(c) === 'Sotano');
+    const nekoEnabled = nekoList.filter((c) => c.enabled).length;
+    const sotanoEnabled = sotanoList.filter((c) => c.enabled).length;
+    return {
+      nekotina: {
+        total: nekoList.length,
+        enabled: nekoEnabled,
+        isOn: nekoEnabled > 0,
+      },
+      sotano: {
+        total: sotanoList.length,
+        enabled: sotanoEnabled,
+        isOn: sotanoEnabled > 0,
+      },
+    };
+  }, [allCommands]);
+
+  const handleToggleMasterBot = async (botTarget: 'Nekotina' | 'Sotano', nextEnabled: boolean) => {
+    setTogglingMasterBot(botTarget);
+    const displayLabel = botTarget === 'Nekotina' ? 'NEKOTINA' : 'SÓTANO';
+    try {
+      const res = await sotanoApi.toggleBotMaster(botTarget, nextEnabled);
+      if (nextEnabled) {
+        toast.success(`Interruptor Maestro ${displayLabel}: ON`, {
+          description: `${res.updatedCount} comandos reactivados y reprogramados al instante.`,
+        });
+      } else {
+        toast.warning(`Interruptor Maestro ${displayLabel}: OFF`, {
+          description: `${res.updatedCount} comandos pausados inmediatamente.`,
+        });
+      }
+    } catch (err) {
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : `Error cambiando Interruptor Maestro ${displayLabel}`,
+      );
+    } finally {
+      setTogglingMasterBot(null);
+    }
+  };
 
   const getNearestCountdown = (commandId: string, accountId?: string): number | undefined => {
     if (accountId) return nextRunTimestamps[accountId]?.[commandId];
@@ -397,6 +618,7 @@ export function CommandsPage({
           id: editor.id.trim(),
           name: editor.name.trim(),
           commandText: editor.commandText.trim(),
+          botTarget: editor.commandText.trim().startsWith('*') ? 'Sotano' : 'Nekotina',
           intervalSec: editorTotalSec,
           enabled: editor.enabled,
           autoConfirmButton: editor.autoConfirmButton,
@@ -511,6 +733,166 @@ export function CommandsPage({
 
   return (
     <div className="space-y-5">
+      {/* Master Kill Switches per Bot */}
+      <div className="grid gap-3.5 md:grid-cols-2">
+        {/* Master Switch: NEKOTINA */}
+        <Card
+          className={`flex items-center justify-between gap-4 p-4 transition-all ${
+            botMasterStats.nekotina.isOn
+              ? 'border-[#FF477E]/45 bg-[#FF477E]/[0.08] shadow-[0_0_20px_rgba(255,71,126,0.12)]'
+              : 'border-white/10 bg-[#1A162B]'
+          }`}
+        >
+          <div className="flex min-w-0 items-center gap-3">
+            <div
+              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ring-1 ring-inset ${
+                botMasterStats.nekotina.isOn
+                  ? 'bg-[#FF477E]/20 text-[#FF85AA] ring-[#FF477E]/45'
+                  : 'bg-[#120E21] text-[#7E70A6] ring-white/10'
+              }`}
+            >
+              <Power className="h-5 w-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-xs font-bold tracking-wide text-[#F4F0FF] uppercase">
+                  Interruptor Maestro NEKOTINA
+                </h3>
+                <Badge tone={botMasterStats.nekotina.isOn ? 'accent' : 'neutral'}>
+                  {botMasterStats.nekotina.isOn ? 'ON' : 'OFF'}
+                </Badge>
+              </div>
+              <p className="mt-0.5 font-mono text-[11px] tabular-nums text-[#A699C9]">
+                {botMasterStats.nekotina.enabled} / {botMasterStats.nekotina.total} comandos activos
+                {' · '}prefijo <span className="text-[#FF85AA]">!</span>
+              </p>
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2.5">
+            <Switch
+              aria-label="Interruptor Maestro NEKOTINA"
+              checked={botMasterStats.nekotina.isOn}
+              disabled={togglingMasterBot === 'Nekotina' || botMasterStats.nekotina.total === 0}
+              onCheckedChange={(checked) => void handleToggleMasterBot('Nekotina', checked)}
+            />
+          </div>
+        </Card>
+
+        {/* Master Switch: SÓTANO */}
+        <Card
+          className={`flex items-center justify-between gap-4 p-4 transition-all ${
+            botMasterStats.sotano.isOn
+              ? 'border-[#00F5D4]/45 bg-[#00F5D4]/[0.07] shadow-[0_0_20px_rgba(0,245,212,0.10)]'
+              : 'border-white/10 bg-[#1A162B]'
+          }`}
+        >
+          <div className="flex min-w-0 items-center gap-3">
+            <div
+              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ring-1 ring-inset ${
+                botMasterStats.sotano.isOn
+                  ? 'bg-[#00F5D4]/20 text-[#00F5D4] ring-[#00F5D4]/45'
+                  : 'bg-[#120E21] text-[#7E70A6] ring-white/10'
+              }`}
+            >
+              <Power className="h-5 w-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-xs font-bold tracking-wide text-[#F4F0FF] uppercase">
+                  Interruptor Maestro SÓTANO
+                </h3>
+                <Badge tone={botMasterStats.sotano.isOn ? 'cyan' : 'neutral'}>
+                  {botMasterStats.sotano.isOn ? 'ON' : 'OFF'}
+                </Badge>
+              </div>
+              <p className="mt-0.5 font-mono text-[11px] tabular-nums text-[#A699C9]">
+                {botMasterStats.sotano.enabled} / {botMasterStats.sotano.total} comandos activos
+                {' · '}prefijo <span className="text-[#00F5D4]">*</span>
+              </p>
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2.5">
+            <Switch
+              aria-label="Interruptor Maestro SÓTANO"
+              checked={botMasterStats.sotano.isOn}
+              disabled={togglingMasterBot === 'Sotano' || botMasterStats.sotano.total === 0}
+              onCheckedChange={(checked) => void handleToggleMasterBot('Sotano', checked)}
+            />
+          </div>
+        </Card>
+      </div>
+
+      {/* Presets by Short Code & Trivia Dictionary Bar */}
+      <Card className="flex flex-col gap-3 p-3.5 lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="primary"
+            size="md"
+            disabled={sharingPreset}
+            onClick={() => void handleSharePreset()}
+          >
+            <Share2 className="h-3.5 w-3.5" />
+            {sharingPreset ? 'Generando...' : 'Compartir Configuración'}
+          </Button>
+
+          {lastSharedCode && (
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(lastSharedCode);
+                  toast.success(`Código ${lastSharedCode} copiado`);
+                } catch {
+                  toast.info(`Código: ${lastSharedCode}`);
+                }
+              }}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 font-mono text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20"
+              title="Copiar código al portapapeles"
+            >
+              <Check className="h-3.5 w-3.5" />
+              {lastSharedCode}
+              <Copy className="h-3 w-3 opacity-80" />
+            </button>
+          )}
+
+          <Button
+            variant="outline"
+            size="md"
+            onClick={() => {
+              setDictCategory('trivia');
+              setDictSheetOpen(true);
+              void loadMinigameDictionary();
+            }}
+          >
+            <BookOpen className="h-3.5 w-3.5 text-emerald-400" />
+            Diccionario de Trivia
+          </Button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Input
+            value={importCodeInput}
+            onChange={(e) => setImportCodeInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') void handleImportPreset();
+            }}
+            placeholder="Código ej. SOT-9X2P"
+            className="w-44 font-mono text-xs"
+          />
+          <Button
+            variant="secondary"
+            size="md"
+            disabled={importingPreset || !importCodeInput.trim()}
+            onClick={() => void handleImportPreset()}
+          >
+            <Download className="h-3.5 w-3.5" />
+            {importingPreset ? 'Importando...' : 'Importar con Código'}
+          </Button>
+        </div>
+      </Card>
+
       {/* Scope Bar: Global vs Per-Account Customization */}
       <Card className="flex flex-col gap-3 p-3.5 sm:flex-row sm:items-center sm:justify-between">
         <Tabs value={scope} onValueChange={(v) => setScope(v as 'global' | 'account')}>
@@ -608,6 +990,15 @@ export function CommandsPage({
             <ShoppingBag className="h-3.5 w-3.5 text-indigo-400" />
             Tienda / Admin / Eventos
           </TabsTrigger>
+          <TabsTrigger value="minigames">
+            <Gamepad2 className="h-3.5 w-3.5 text-emerald-400" />
+            Minijuegos ({minigameCommands.length})
+            {pendingMinigameQuestions.length > 0 && (
+              <span className="ml-1 rounded-full bg-amber-500/25 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                {pendingMinigameQuestions.length}
+              </span>
+            )}
+          </TabsTrigger>
           <TabsTrigger value="automation">
             <Wrench className="h-3.5 w-3.5 text-amber-400" />
             Gólems / Reparación / Vida Extra
@@ -652,7 +1043,7 @@ export function CommandsPage({
                               </h4>
                               {override && <Badge tone="accent">Override</Badge>}
                             </div>
-                            <code className="mt-1 inline-block rounded bg-[#18181B] px-1.5 py-0.5 font-mono text-[11px] text-indigo-300">
+                            <code className="mt-1 inline-block rounded bg-[#120E21] px-1.5 py-0.5 font-mono text-[11px] text-[#00F5D4]">
                               {effectiveText}
                             </code>
                           </div>
@@ -667,12 +1058,12 @@ export function CommandsPage({
                           />
                         </div>
 
-                        <div className="mt-3.5 flex items-center justify-between rounded-lg border border-white/5 bg-[#18181B] px-3 py-2 font-mono text-xs tabular-nums">
-                          <span className="flex items-center gap-1.5 text-zinc-300">
-                            <Clock className="h-3.5 w-3.5 text-zinc-500" />
+                        <div className="mt-3.5 flex items-center justify-between rounded-lg border border-white/10 bg-[#120E21] px-3 py-2 font-mono text-xs tabular-nums">
+                          <span className="flex items-center gap-1.5 text-[#D6CCF2]">
+                            <Clock className="h-3.5 w-3.5 text-[#FF477E]" />
                             {formatDuration(effectiveInterval)}
                           </span>
-                          <span className={nextTs ? 'font-semibold text-emerald-300' : 'text-zinc-500'}>
+                          <span className={nextTs ? 'font-semibold text-[#00F5D4]' : 'text-[#7E70A6]'}>
                             {formatCountdown(nextTs, nowMs)}
                           </span>
                         </div>
@@ -788,7 +1179,7 @@ export function CommandsPage({
                         {activeAccount.customCommands.map((cc) => (
                           <div
                             key={cc.id}
-                            className="flex items-center justify-between rounded-lg border border-white/10 bg-[#18181B] p-3"
+                            className="flex items-center justify-between rounded-lg border border-white/10 bg-[#120E21] p-3 transition-colors hover:border-[#FF477E]/30"
                           >
                             <div className="min-w-0">
                               <p className="truncate text-xs font-semibold text-zinc-100">
@@ -876,6 +1267,32 @@ export function CommandsPage({
                 ? openOverrideEditor(activeAccount, cmd)
                 : openGlobalEditor(cmd)
             }
+          />
+        </TabsContent>
+
+        {/* Tab 3c: Minijuegos con Aprendizaje en Vivo — Trivia, Emoji, Película, Anime */}
+        <TabsContent value="minigames">
+          <MinigamesSection
+            commands={allCommands}
+            accounts={accounts}
+            activeAccount={activeAccount}
+            scope={scope}
+            nextRunTimestamps={nextRunTimestamps}
+            nowMs={nowMs}
+            pendingQuestions={pendingMinigameQuestions}
+            onDismissPending={onDismissPendingMinigameQuestion}
+            onToggleCommand={(cmd) =>
+              scope === 'account' && activeAccount
+                ? handleQuickToggleOverride(activeAccount, cmd)
+                : handleQuickToggleGlobal(cmd)
+            }
+            onEditCommand={(cmd) =>
+              scope === 'account' && activeAccount
+                ? openOverrideEditor(activeAccount, cmd)
+                : openGlobalEditor(cmd)
+            }
+            onRunCommandNow={handleRunNekotinaCommandNow}
+            runningCommandId={runningCommandId}
           />
         </TabsContent>
 
@@ -968,8 +1385,8 @@ export function CommandsPage({
                     />
                   </div>
                 </div>
-                <div className="flex items-center justify-between rounded-lg border border-white/5 bg-[#18181B] px-3 py-2">
-                  <span className="text-xs text-zinc-300">Auto-reactivar</span>
+                <div className="flex items-center justify-between rounded-lg border border-white/10 bg-[#120E21] px-3 py-2">
+                  <span className="text-xs text-[#D6CCF2]">Auto-reactivar</span>
                   <Switch
                     checked={golemDraft.autoReactivate}
                     onCheckedChange={(checked) =>
@@ -1130,8 +1547,8 @@ export function CommandsPage({
                     className="font-mono"
                   />
                 </div>
-                <div className="flex items-center justify-between rounded-lg border border-white/5 bg-[#18181B] px-3 py-2">
-                  <span className="text-xs text-zinc-300">Auto-comprar si falta</span>
+                <div className="flex items-center justify-between rounded-lg border border-white/10 bg-[#120E21] px-3 py-2">
+                  <span className="text-xs text-[#D6CCF2]">Auto-comprar si falta</span>
                   <Switch
                     checked={extraLifeDraft.autoBuy}
                     onCheckedChange={(checked) =>
@@ -1153,6 +1570,145 @@ export function CommandsPage({
           )}
         </TabsContent>
       </Tabs>
+
+      {/* Editable Trivia / Minigames Dictionary Sheet */}
+      <Sheet open={dictSheetOpen} onOpenChange={setDictSheetOpen}>
+        <SheetContent className="max-w-xl">
+          <SheetHeader>
+            <SheetTitle className="flex items-center gap-2">
+              <BookOpen className="h-4 w-4 text-emerald-400" />
+              Diccionario de Trivia y Minijuegos
+            </SheetTitle>
+            <SheetDescription>
+              Edita <code className="font-mono text-zinc-300">minigame-answers.json</code> en vivo.
+              El bot responde automáticamente por chat o haciendo clic en el botón coincidente.
+            </SheetDescription>
+          </SheetHeader>
+
+          <SheetBody className="space-y-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="w-40">
+                <Select
+                  value={dictCategory}
+                  onValueChange={(v) => setDictCategory(v as MinigameType)}
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="trivia">Trivia (*trivia)</SelectItem>
+                    <SelectItem value="emoji">Emoji (*emoji)</SelectItem>
+                    <SelectItem value="pelicula">Película (*pelicula)</SelectItem>
+                    <SelectItem value="anime">Anime (*anime)</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <Input
+                value={dictSearch}
+                onChange={(e) => setDictSearch(e.target.value)}
+                placeholder="Buscar pregunta o respuesta..."
+                className="flex-1"
+              />
+            </div>
+
+            <div className="space-y-2.5 rounded-xl border border-white/10 bg-[#120E21] p-3.5">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                Añadir o actualizar par ({dictCategory})
+              </p>
+              <div className="space-y-1">
+                <Label>Pregunta o pista exacta</Label>
+                <Input
+                  value={dictQuestion}
+                  onChange={(e) => setDictQuestion(e.target.value)}
+                  placeholder="ej. ¿Cuál es la capital de Japón?"
+                />
+              </div>
+              <div className="flex gap-2">
+                <div className="flex-1 space-y-1">
+                  <Label>Respuesta exacta</Label>
+                  <Input
+                    value={dictAnswer}
+                    onChange={(e) => setDictAnswer(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void handleSaveDictionaryEntry();
+                    }}
+                    placeholder="ej. Tokio"
+                  />
+                </div>
+                <div className="flex items-end">
+                  <Button
+                    variant="primary"
+                    size="md"
+                    disabled={savingDictEntry || !dictQuestion.trim() || !dictAnswer.trim()}
+                    onClick={() => void handleSaveDictionaryEntry()}
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Guardar
+                  </Button>
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                <span>Entradas en {dictCategory}</span>
+                <span className="font-mono tabular-nums">{filteredDictionaryEntries.length}</span>
+              </div>
+
+              <div className="max-h-[42vh] space-y-2 overflow-y-auto pr-1">
+                {filteredDictionaryEntries.length === 0 ? (
+                  <p className="rounded-lg border border-dashed border-white/10 p-4 text-center text-xs text-zinc-500">
+                    No hay entradas coincidentes en esta categoría.
+                  </p>
+                ) : (
+                  filteredDictionaryEntries.map(([q, a]) => (
+                    <div
+                      key={q}
+                      className="flex items-start justify-between gap-2 rounded-lg border border-white/10 bg-[#1A162B] p-2.5"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs text-zinc-200">{q}</p>
+                        <p className="mt-1 font-mono text-[11px] font-semibold text-emerald-300">
+                          → {a}
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-7 w-7 text-zinc-400 hover:text-zinc-100"
+                          title="Editar"
+                          onClick={() => {
+                            setDictQuestion(q);
+                            setDictAnswer(a);
+                          }}
+                        >
+                          <Edit3 className="h-3.5 w-3.5" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-7 w-7 text-zinc-500 hover:bg-rose-500/10 hover:text-rose-400"
+                          title="Eliminar"
+                          onClick={() => void handleDeleteDictionaryEntry(q)}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </SheetBody>
+
+          <SheetFooter>
+            <Button variant="outline" size="sm" onClick={() => setDictSheetOpen(false)}>
+              Cerrar
+            </Button>
+          </SheetFooter>
+        </SheetContent>
+      </Sheet>
 
       {/* Manual Command Editor Lateral Sheet */}
       <Sheet open={editor !== null} onOpenChange={(open) => !open && setEditor(null)}>
@@ -1192,8 +1748,8 @@ export function CommandsPage({
                   </div>
                 </div>
 
-                <div className="flex items-center justify-between rounded-lg border border-white/10 bg-[#18181B] px-3.5 py-2.5">
-                  <span className="text-xs font-medium text-zinc-100">Comando activo</span>
+                <div className="flex items-center justify-between rounded-lg border border-white/10 bg-[#120E21] px-3.5 py-2.5">
+                  <span className="text-xs font-medium text-[#F4F0FF]">Comando activo</span>
                   <Switch
                     checked={editor.enabled}
                     onCheckedChange={(checked) => setEditor({ ...editor, enabled: checked })}
@@ -1213,7 +1769,7 @@ export function CommandsPage({
                 )}
 
                 {/* H / M / S Time Control */}
-                <div className="space-y-3 rounded-xl border border-white/10 bg-[#18181B] p-4">
+                <div className="space-y-3 rounded-xl border border-white/10 bg-[#120E21] p-4">
                   <div className="flex items-center justify-between">
                     <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
                       Intervalo H / M / S
@@ -1307,8 +1863,8 @@ export function CommandsPage({
                         Opciones avanzadas
                       </p>
 
-                      <div className="flex items-center justify-between rounded-lg border border-white/5 bg-[#18181B] px-3 py-2">
-                        <span className="text-xs text-zinc-200">Confirmar botón automáticamente</span>
+                      <div className="flex items-center justify-between rounded-lg border border-white/10 bg-[#120E21] px-3 py-2">
+                        <span className="text-xs text-[#F4F0FF]">Confirmar botón automáticamente</span>
                         <Switch
                           checked={editor.autoConfirmButton}
                           onCheckedChange={(checked) =>

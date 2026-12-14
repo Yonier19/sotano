@@ -5,3 +5,5 @@ export * from './scheduleStateStore.js';
 export * from './casinoStatsStore.js';
 export * from './sotanoBalanceStore.js';
 export * from './localRepository.js';
+export * from './userAuthStore.js';
+export * from './presetStore.js';

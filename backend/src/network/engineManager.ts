@@ -1,4 +1,13 @@
 import { EventEmitter } from 'node:events';
+import {
+  defaultMinigameDictionaryStore,
+  type MinigameDictionaryStore,
+} from '../commands/minigames/minigame-answers.js';
+import {
+  MinigameAutoResponder,
+  type UnknownMinigameQuestionEvent,
+} from '../commands/minigames/minigameCommand.js';
+import type { BotMessage } from '../core/interactionHelper.js';
 import type { CommandExecutionResult } from '../core/commandModule.js';
 import type { CommandRegistry } from '../core/commandRegistry.js';
 import { CasinoSessionStatsStore } from '../data/casinoStatsStore.js';
@@ -31,11 +40,14 @@ export interface EngineManagerDeps {
   missionManager?: NetworkMissionManager;
   casinoStatsStore?: CasinoSessionStatsStore;
   sotanoBalanceStore?: SotanoBalanceStore;
+  minigameResponder?: MinigameAutoResponder;
+  minigameDictionaryStore?: MinigameDictionaryStore;
 }
 
 export interface EngineManagerEvents {
   statusChange: (payload: { running: boolean; engines: AccountEngineStatus[] }) => void;
   captcha: (alert: CaptchaAlert) => void;
+  unknownMinigameQuestion: (payload: UnknownMinigameQuestionEvent) => void;
 }
 
 /**
@@ -56,6 +68,7 @@ export class EngineManager extends EventEmitter {
   public readonly missionManager: NetworkMissionManager;
   public readonly casinoStatsStore: CasinoSessionStatsStore;
   public readonly sotanoBalanceStore: SotanoBalanceStore;
+  public readonly minigameResponder: MinigameAutoResponder;
 
   private readonly engines = new Map<string, DiscordAccountEngine>();
   private serviceRunning = false;
@@ -84,10 +97,19 @@ export class EngineManager extends EventEmitter {
       new NetworkMissionManager({ diagnosticEngine: this.diagnosticEngine });
     this.casinoStatsStore = deps.casinoStatsStore ?? new CasinoSessionStatsStore();
     this.sotanoBalanceStore = deps.sotanoBalanceStore ?? new SotanoBalanceStore();
+    this.minigameResponder =
+      deps.minigameResponder ??
+      new MinigameAutoResponder({
+        dictionaryStore: deps.minigameDictionaryStore ?? defaultMinigameDictionaryStore,
+      });
 
     this.missionManager.on('captcha', (alert) => {
       this.emit('captcha', alert);
       this.emitStatus();
+    });
+
+    this.minigameResponder.on('unknownQuestion', (payload) => {
+      this.emit('unknownMinigameQuestion', payload);
     });
   }
 
@@ -115,9 +137,63 @@ export class EngineManager extends EventEmitter {
     this.liveLogStore.append({
       level: 'info',
       source: 'engineManager',
-      message: `Servicio Sótano iniciado (dryRun=${this.repository.currentState.dryRun}).`,
+      message: `Servicio Farmea iniciado (dryRun=${this.repository.currentState.dryRun}).`,
     });
     await this.syncWithState();
+  }
+
+  /**
+   * Automatically resumes 24/7 headless execution on server boot when persisted
+   * accounts are enabled (and not paused by captcha) and `serviceAutoStart` is not disabled.
+   * Lifecycle lives exclusively on the Node.js server and never depends on browser/WS clients.
+   */
+  async autoStartIfPersistedActive(options?: {
+    envAutoStart?: string;
+  }): Promise<{ started: boolean; reason: string; activeAccounts: number }> {
+    const state = this.repository.currentState;
+    const activeAccounts = state.accounts
+      .slice(0, MAX_ACCOUNTS)
+      .filter((acc) => acc.enabled && !acc.pausedByCaptcha);
+
+    const envFlag = (options?.envAutoStart ?? process.env.AUTO_START_ENGINE ?? '').trim().toLowerCase();
+    if (envFlag === 'false' || envFlag === '0') {
+      return {
+        started: false,
+        reason: 'AUTO_START_ENGINE disabled via environment',
+        activeAccounts: activeAccounts.length,
+      };
+    }
+
+    const forceStart = envFlag === 'true' || envFlag === '1';
+    if (!forceStart && state.serviceAutoStart === false) {
+      return {
+        started: false,
+        reason: 'serviceAutoStart is false in persisted state',
+        activeAccounts: activeAccounts.length,
+      };
+    }
+
+    if (activeAccounts.length === 0) {
+      return {
+        started: false,
+        reason: 'No active persisted accounts to auto-start',
+        activeAccounts: 0,
+      };
+    }
+
+    await this.startService();
+    this.liveLogStore.append({
+      level: 'success',
+      source: 'engineManager',
+      message: `Auto-arranque 24/7 activado en servidor: ${activeAccounts.length} cuenta(s) reanudada(s) sin depender del navegador.`,
+      metadata: { activeAccounts: activeAccounts.length, headless: true },
+    });
+
+    return {
+      started: true,
+      reason: 'Persisted active accounts resumed automatically',
+      activeAccounts: activeAccounts.length,
+    };
   }
 
   async stopService(): Promise<void> {
@@ -126,10 +202,11 @@ export class EngineManager extends EventEmitter {
     await Promise.allSettled(stopPromises);
     this.engines.clear();
     this.scheduleStateStore.clearAll();
+    await this.scheduleStateStore.flushPersistence();
     this.liveLogStore.append({
       level: 'warn',
       source: 'engineManager',
-      message: 'Servicio Sótano detenido; todas las conexiones cerradas.',
+      message: 'Servicio Farmea detenido; todas las conexiones cerradas.',
     });
     this.emitStatus();
   }
@@ -138,7 +215,7 @@ export class EngineManager extends EventEmitter {
    * Synchronizes active account engines with `repository.currentState`.
    * Starts enabled accounts (not paused by captcha) and stops removed/disabled/paused accounts.
    */
-  async syncWithState(): Promise<void> {
+  async syncWithState(options?: { forceBotTarget?: string; forceAll?: boolean }): Promise<void> {
     if (!this.serviceRunning) {
       this.emitStatus();
       return;
@@ -176,15 +253,24 @@ export class EngineManager extends EventEmitter {
           diagnosticEngine: this.diagnosticEngine,
           casinoStatsStore: this.casinoStatsStore,
           sotanoBalanceStore: this.sotanoBalanceStore,
+          minigameResponder: this.minigameResponder,
         });
         this.engines.set(account.id, engine);
         await engine.start();
       } else {
-        engine.resyncSchedules();
+        engine.resyncSchedules(options);
       }
     }
 
     this.emitStatus();
+  }
+
+  /**
+   * Forces every running DiscordAccountEngine to immediately recalculate `dueTimes`
+   * for all commands associated with `botTarget`.
+   */
+  async recalculateBotTargetDueTimes(botTarget: string): Promise<void> {
+    await this.syncWithState({ forceBotTarget: botTarget });
   }
 
   async resumeAccountFromCaptcha(accountId: string): Promise<void> {
@@ -238,6 +324,7 @@ export class EngineManager extends EventEmitter {
       diagnosticEngine: this.diagnosticEngine,
       casinoStatsStore: this.casinoStatsStore,
       sotanoBalanceStore: this.sotanoBalanceStore,
+      minigameResponder: this.minigameResponder,
     });
 
     if (this.repository.currentState.dryRun) {
@@ -290,9 +377,52 @@ export class EngineManager extends EventEmitter {
       diagnosticEngine: this.diagnosticEngine,
       casinoStatsStore: this.casinoStatsStore,
       sotanoBalanceStore: this.sotanoBalanceStore,
+      minigameResponder: this.minigameResponder,
     });
 
     return oneShotEngine.runCommandNow(commandId, commandTextOverride);
+  }
+
+  /**
+   * Sends a direct chat message through a specific account's engine (or one-shot engine when stopped),
+   * used by live-learning minigames (`learn-and-reply`) and respecting `dry-run` mode.
+   */
+  async sendAccountMessage(
+    accountId: string,
+    content: string,
+    channelId?: string,
+  ): Promise<BotMessage | null> {
+    const account = this.repository.currentState.accounts.find((a) => a.id === accountId);
+    if (!account) {
+      throw new Error(`Account "${accountId}" not found`);
+    }
+    const targetChannel = channelId?.trim() || account.channelId;
+    if (!targetChannel) {
+      throw new Error(`Account "${accountId}" has no target channelId configured`);
+    }
+
+    const existingEngine = this.engines.get(accountId);
+    if (existingEngine) {
+      return existingEngine.enqueue(() => existingEngine.sendMessage(content, targetChannel));
+    }
+
+    const oneShotEngine = new DiscordAccountEngine({
+      accountId,
+      repository: this.repository,
+      liveLogStore: this.liveLogStore,
+      scheduleStateStore: this.scheduleStateStore,
+      commandRegistry: this.commandRegistry,
+      interactionHelper: this.interactionHelper,
+      autoRepairManager: this.autoRepairManager,
+      golemManager: this.golemManager,
+      extraLifeManager: this.extraLifeManager,
+      missionManager: this.missionManager,
+      diagnosticEngine: this.diagnosticEngine,
+      casinoStatsStore: this.casinoStatsStore,
+      sotanoBalanceStore: this.sotanoBalanceStore,
+      minigameResponder: this.minigameResponder,
+    });
+    return oneShotEngine.sendMessage(content, targetChannel);
   }
 
   registerProcessShutdownHooks(): void {

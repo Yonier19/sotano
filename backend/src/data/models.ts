@@ -14,12 +14,63 @@ export const AccountCommandOverrideSchema = z.object({
 
 export type AccountCommandOverride = z.infer<typeof AccountCommandOverrideSchema>;
 
+export const BOT_TARGET_NEKOTINA = 'Nekotina';
+export const BOT_TARGET_SOTANO = 'Sotano';
+
+const SOTANO_BOT_COMMAND_IDS = new Set(['spaceman', 'blackjack', 'football', 'ruleta']);
+
+export function normalizeBotTarget(raw: string): string {
+  const normalized = raw
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  if (normalized === 'nekotina' || normalized === 'neko') {
+    return BOT_TARGET_NEKOTINA;
+  }
+  if (
+    normalized === 'sotano' ||
+    normalized === 'sotanobot' ||
+    normalized === 'sotanobotapp' ||
+    normalized === 'el sotano'
+  ) {
+    return BOT_TARGET_SOTANO;
+  }
+  return raw.trim();
+}
+
+export function inferBotTarget(command: {
+  id?: string;
+  commandText?: string;
+  category?: string;
+  botTarget?: string;
+}): string {
+  if (command.botTarget && command.botTarget.trim().length > 0) {
+    return normalizeBotTarget(command.botTarget);
+  }
+  const id = (command.id ?? '').trim().toLowerCase();
+  const text = (command.commandText ?? '').trim();
+  const category = (command.category ?? '').trim().toLowerCase();
+
+  if (
+    text.startsWith('*') ||
+    id.startsWith('sotano-') ||
+    category.startsWith('sotano-') ||
+    category === 'casino' ||
+    SOTANO_BOT_COMMAND_IDS.has(id)
+  ) {
+    return BOT_TARGET_SOTANO;
+  }
+  return BOT_TARGET_NEKOTINA;
+}
+
 export const BotCommandSchema = z
   .object({
     id: z.string().trim().min(1),
     name: z.string().trim().min(1),
     commandText: z.string().trim().min(1),
     category: z.string().trim().min(1).optional(),
+    botTarget: z.string().trim().min(1).optional(),
     intervalSec: z.number().finite().positive(),
     enabled: z.boolean().default(true),
     autoConfirmButton: z.boolean().default(false),
@@ -32,7 +83,11 @@ export const BotCommandSchema = z
   .refine((cmd) => cmd.chainDelayMaxSec >= cmd.chainDelayMinSec, {
     message: 'chainDelayMaxSec must be greater than or equal to chainDelayMinSec',
     path: ['chainDelayMaxSec'],
-  });
+  })
+  .transform((cmd) => ({
+    ...cmd,
+    botTarget: inferBotTarget(cmd),
+  }));
 
 export type BotCommand = z.infer<typeof BotCommandSchema>;
 
@@ -234,6 +289,7 @@ export const AppStateSchema = z
     version: z.number().int().positive().default(APP_STATE_VERSION),
     updatedAt: z.string().datetime().default(() => new Date().toISOString()),
     dryRun: z.boolean().default(false),
+    serviceAutoStart: z.boolean().default(true),
     settings: GlobalSettingsSchema.default({}),
     accounts: z
       .array(AccountProfileSchema)

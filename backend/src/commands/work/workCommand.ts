@@ -16,6 +16,7 @@ export class WorkCommandModule extends BaseCommandModule {
       id: this.id,
       name: this.name,
       commandText: '!w',
+      botTarget: 'Nekotina',
       intervalSec: this.defaultIntervalSec,
       enabled: true,
       autoConfirmButton: false,

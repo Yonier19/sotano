@@ -1,0 +1,31 @@
+# Render Blueprint — Farmea (Frontend + Backend 24/7 en un solo Web Service)
+services:
+  - type: web
+    name: farmea
+    runtime: node
+    plan: starter
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: SERVE_FRONTEND
+        value: "true"
+      - key: SOTANO_JWT_SECRET
+        generateValue: true
+      - key: SOTANO_MASTER_KEY
+        generateValue: true
+      - key: ADMIN_USERNAME
+        value: admin
+      # Opcional: si montas un Persistent Disk en Render (ej. /var/data),
+      # descomenta DATA_DIR y disk para conservar usuarios, tokens cifrados y estado 24/7 entre deploys.
+      # - key: DATA_DIR
+      #   value: /var/data
+    # disk:
+    #   name: farmea-data
+    #   mountPath: /var/data
+    #   sizeGB: 1

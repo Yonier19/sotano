@@ -25,6 +25,7 @@ export class SotanoDailyCommandModule extends BaseCommandModule {
       id: this.id,
       name: this.name,
       commandText: '*daily',
+      botTarget: 'Sotano',
       intervalSec: this.defaultIntervalSec,
       enabled: false,
       autoConfirmButton: false,

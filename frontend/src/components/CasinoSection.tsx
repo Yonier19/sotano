@@ -119,7 +119,7 @@ export function CasinoSection({
         </CardHeader>
 
         <CardContent className="grid gap-4 md:grid-cols-3">
-          <div className="space-y-2 rounded-lg border border-white/5 bg-[#18181B] p-3">
+          <div className="space-y-2 rounded-lg border border-white/5 bg-[#120E21] p-3">
             <div className="flex items-center justify-between">
               <Label>Apuesta (Sotcoins)</Label>
               <span className="font-mono text-xs font-semibold tabular-nums text-indigo-300">
@@ -133,7 +133,7 @@ export function CasinoSection({
               step={10}
               value={Math.min(Math.max(draft.betAmount, CASINO_MIN_BET), CASINO_MAX_BET)}
               onChange={(e) => setDraft({ ...draft, betAmount: Number(e.target.value) })}
-              className="w-full accent-indigo-500"
+              className="w-full accent-[#FF477E]"
             />
             <Input
               type="number"
@@ -150,7 +150,7 @@ export function CasinoSection({
             )}
           </div>
 
-          <div className="space-y-1.5 rounded-lg border border-white/5 bg-[#18181B] p-3">
+          <div className="space-y-1.5 rounded-lg border border-white/5 bg-[#120E21] p-3">
             <Label htmlFor="casino-stoploss">Stop-Loss (0 = desactivado)</Label>
             <Input
               id="casino-stoploss"
@@ -168,7 +168,7 @@ export function CasinoSection({
             </p>
           </div>
 
-          <div className="space-y-1.5 rounded-lg border border-white/5 bg-[#18181B] p-3">
+          <div className="space-y-1.5 rounded-lg border border-white/5 bg-[#120E21] p-3">
             <Label htmlFor="casino-cooldown">Cooldown entre juegos distintos (s)</Label>
             <Input
               id="casino-cooldown"
@@ -198,7 +198,7 @@ export function CasinoSection({
             <div className="flex items-center gap-2">
               <Rocket className="h-4 w-4 text-indigo-400" />
               <h4 className="text-sm font-semibold text-zinc-100">Spaceman</h4>
-              <code className="rounded bg-[#18181B] px-1.5 py-0.5 font-mono text-[11px] text-indigo-300">
+              <code className="rounded bg-[#120E21] px-1.5 py-0.5 font-mono text-[11px] text-indigo-300">
                 *spaceman {draft.betAmount}
               </code>
             </div>
@@ -264,7 +264,7 @@ export function CasinoSection({
             <div className="flex items-center gap-2">
               <Spade className="h-4 w-4 text-emerald-400" />
               <h4 className="text-sm font-semibold text-zinc-100">Blackjack</h4>
-              <code className="rounded bg-[#18181B] px-1.5 py-0.5 font-mono text-[11px] text-indigo-300">
+              <code className="rounded bg-[#120E21] px-1.5 py-0.5 font-mono text-[11px] text-indigo-300">
                 *blackjack {draft.betAmount}
               </code>
             </div>
@@ -292,7 +292,7 @@ export function CasinoSection({
               />
             </div>
             <div className="flex items-end">
-              <div className="flex h-8 w-full items-center justify-between rounded-lg border border-white/10 bg-[#09090B] px-3">
+              <div className="flex h-8 w-full items-center justify-between rounded-lg border border-white/10 bg-[#0F0C1B] px-3">
                 <span className="text-xs text-zinc-300">Estrategia básica</span>
                 <Switch
                   checked={draft.blackjack.useBasicStrategy}
@@ -372,7 +372,7 @@ export function CasinoSection({
             <div className="flex items-center gap-2">
               <Trophy className="h-4 w-4 text-amber-400" />
               <h4 className="text-sm font-semibold text-zinc-100">Football Studio</h4>
-              <code className="rounded bg-[#18181B] px-1.5 py-0.5 font-mono text-[11px] text-indigo-300">
+              <code className="rounded bg-[#120E21] px-1.5 py-0.5 font-mono text-[11px] text-indigo-300">
                 *football {draft.betAmount}
               </code>
             </div>
@@ -403,7 +403,7 @@ export function CasinoSection({
               </Select>
             </div>
             <div className="flex items-end">
-              <div className="flex h-8 w-full items-center justify-between rounded-lg border border-white/10 bg-[#09090B] px-3">
+              <div className="flex h-8 w-full items-center justify-between rounded-lg border border-white/10 bg-[#0F0C1B] px-3">
                 <span className="text-xs text-zinc-300">Como argumento</span>
                 <Switch
                   checked={draft.football.useCommandArg}
@@ -482,7 +482,7 @@ export function CasinoSection({
             <div className="flex items-center gap-2">
               <Disc3 className="h-4 w-4 text-rose-400" />
               <h4 className="text-sm font-semibold text-zinc-100">Ruleta</h4>
-              <code className="rounded bg-[#18181B] px-1.5 py-0.5 font-mono text-[11px] text-indigo-300">
+              <code className="rounded bg-[#120E21] px-1.5 py-0.5 font-mono text-[11px] text-indigo-300">
                 *ruleta {draft.betAmount}
               </code>
             </div>
@@ -514,7 +514,7 @@ export function CasinoSection({
               </Select>
             </div>
             <div className="flex items-end">
-              <div className="flex h-8 w-full items-center justify-between rounded-lg border border-white/10 bg-[#09090B] px-3">
+              <div className="flex h-8 w-full items-center justify-between rounded-lg border border-white/10 bg-[#0F0C1B] px-3">
                 <span className="text-xs text-zinc-300">Usar botones</span>
                 <Switch
                   checked={draft.ruleta.useButtons}

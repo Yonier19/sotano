@@ -18,6 +18,7 @@ export class MineCommandModule extends BaseCommandModule {
       id: this.id,
       name: this.name,
       commandText: '!mine 10',
+      botTarget: 'Nekotina',
       intervalSec: this.defaultIntervalSec,
       enabled: true,
       autoConfirmButton: false,
