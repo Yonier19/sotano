@@ -8,6 +8,7 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
     "db:verify": "tsx src/db/verifyDb.ts",
+    "db:migrate-local": "tsx src/db/migrateLocalToMongo.ts",
     "test": "vitest run",
     "test:watch": "vitest"
   },
