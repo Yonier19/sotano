@@ -1,0 +1,72 @@
+export type BuiltinMinigameCategory = 'trivia' | 'pelicula' | 'anime' | 'emoji';
+
+export type BuiltinMinigamesMap = Record<BuiltinMinigameCategory, Record<string, string>>;
+
+export interface BuiltinMinigameItem {
+  category: BuiltinMinigameCategory;
+  question: string;
+  answer: string;
+  source: 'builtin';
+}
+
+/**
+ * Diccionario base oficial integrado directamente en el código fuente de Farmea.
+ * Siempre disponible en memoria (prioridad #1) sin depender de MongoDB ni de JSON externos.
+ */
+export const BUILTIN_MINIGAMES: BuiltinMinigamesMap = {
+  trivia: {
+    '¿Quién pintó La última cena?': 'Leonardo Da Vinci',
+    '¿Cuál es la moneda oficial del Reino Unido?': 'Libra esterlina',
+    '¿Cuál es el mamífero más grande del planeta?': 'Ballena',
+    '¿Quién compuso la Novena Sinfonía?': 'Ludwig van Beethoven',
+    '¿Quién es el autor de La Odisea?': 'Homero',
+    '¿Quién descubrió la penicilina?': 'Alexander Fleming',
+    '¿Cuál es el planeta más grande del sistema solar?': 'Júpiter',
+    '¿Cuál es el elemento químico cuyo símbolo es Au?': 'Oro',
+    '¿Cómo se llama el proceso por el que las plantas fabrican su alimento?': 'Fotosíntesis',
+    '¿Cuántos corazones tiene un pulpo?': '3',
+    '¿Cuál es el país más grande del mundo en superficie?': 'Rusia',
+    '¿Cuál es el metal líquido a temperatura ambiente?': 'Mercurio',
+    '¿Cuántos huesos tiene el cuerpo humano adulto?': '206',
+    '¿Quién pintó el Guernica?': 'Pablo Picasso',
+    '¿Qué planeta es conocido como el planeta rojo?': 'Marte',
+    '¿Cuántos lados tiene un heptágono?': '7',
+    '¿Cuál es el elemento químico con símbolo Fe?': 'Hierro',
+  },
+  pelicula: {
+    'Un ex-marine parapléjico controla un cuerpo biológico azul en el planeta Pandora.': 'Avatar',
+    'Un niño es olvidado accidentalmente por su familia en Navidad y defiende su casa de dos ladrones.':
+      'Mi Pobre Angelito',
+    'Un arqueólogo aventurero busca reliquias históricas usando un sombrero Fedora y un látigo.':
+      'Indiana Jones',
+    'Un joven con bajo coeficiente intelectual corre por todo Estados Unidos viviendo grandes momentos históricos.':
+      'Forrest Gump',
+  },
+  anime: {
+    'Dos hermanos alquimistas buscan la Piedra Filosofal tras perder partes de sus cuerpos.':
+      'Fullmetal Alchemist',
+    'Un niño sale de su isla para hacer el examen de Cazador y encontrar a su padre.':
+      'Hunter X Hunter',
+    'Cazarrecompensas espaciales viajan en la nave Bebop atrapando criminales por todo el sistema solar.':
+      'Cowboy Bebop',
+    'Un niño huérfano sin magia recibe un grimorio de cinco hojas con un demonio antimagia.':
+      'Black Clover',
+  },
+  emoji: {
+    '🦇 🚗 🃏 🌃': 'Batman',
+    '🦖 🏝️ 🧬 🚙': 'Jurassic Park',
+    '🏐 🐦‍⬛ 🧡 🤾‍♂️': 'Haikyuu',
+    '🎸 💀 🌼 🇲🇽': 'Coco',
+  },
+};
+
+export const BUILTIN_MINIGAME_LIST: readonly BuiltinMinigameItem[] = (
+  ['pelicula', 'anime', 'trivia', 'emoji'] as const
+).flatMap((category) =>
+  Object.entries(BUILTIN_MINIGAMES[category]).map(([question, answer]) => ({
+    category,
+    question,
+    answer,
+    source: 'builtin' as const,
+  })),
+);

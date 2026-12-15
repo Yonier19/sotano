@@ -676,11 +676,13 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
     });
 
     // Simulate Gemini guessing wrong on the first try ("Naruto"), then SótanoBot corrects it!
+    // Disable built-in dictionary here to specifically exercise the Gemini-wrong -> passive auto-learn path.
     const wrongGeminiMock = vi.fn().mockResolvedValue({ answer: 'Naruto' });
     const responder = new MinigameAutoResponder({
       dictionaryStore: dictStore,
       mongoPersistence,
       geminiSolver: wrongGeminiMock,
+      useBuiltinDictionary: false,
     });
 
     const makeCtx = () =>
@@ -759,7 +761,7 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
     expect(sentMessages).toEqual(['Naruto', 'Hunter X Hunter']);
   });
 
-  it('5) preloads all 25 official seed entries (12 original + 13 trivia) into MongoDB on startup without duplicating existing documents', async () => {
+  it('5) preloads all 29 official seed entries (BUILTIN_MINIGAMES) into MongoDB on startup without duplicating existing documents', async () => {
     const { entries, models } = createMinigameMongoMock();
     const mongoPersistence = new MongoPersistenceService({ enabled: true, models });
 
@@ -782,9 +784,9 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
     });
     const schedule = new ScheduleStateStore();
 
-    expect(INITIAL_MINIGAME_SEED).toHaveLength(25);
+    expect(INITIAL_MINIGAME_SEED).toHaveLength(29);
 
-    // Boot #1 -> inserts all 25 seed entries
+    // Boot #1 -> inserts all 29 seed entries
     const boot1 = await mongoPersistence.hydrateAll({
       repository: repo,
       userAuthStore,
@@ -795,15 +797,19 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
     });
     await mongoPersistence.flush();
 
-    expect(boot1.minigamesLoaded).toBe(25);
-    expect(entries).toHaveLength(25);
+    expect(boot1.minigamesLoaded).toBe(29);
+    expect(entries).toHaveLength(29);
     expect(dictStore.getCategory('pelicula')[INITIAL_MINIGAME_SEED[0]!.question]).toBe('Avatar');
+    expect(dictStore.getCategory('trivia')['¿Quién compuso la Novena Sinfonía?']).toBe(
+      'Ludwig van Beethoven',
+    );
     expect(dictStore.getCategory('trivia')['¿Quién es el autor de La Odisea?']).toBe('Homero');
     expect(dictStore.getCategory('trivia')['¿Quién pintó el Guernica?']).toBe('Pablo Picasso');
     expect(dictStore.getCategory('emoji')['🦖 🏝️ 🧬 🚙']).toBe('Jurassic Park');
     expect(dictStore.getCategory('emoji')['🏐 🐦‍⬛ 🧡 🤾‍♂️']).toBe('Haikyuu');
+    expect(dictStore.getCategory('emoji')['🎸 💀 🌼 🇲🇽']).toBe('Coco');
 
-    // Boot #2 -> must NOT create duplicates (still exactly 25 entries!)
+    // Boot #2 -> must NOT create duplicates (still exactly 29 entries!)
     const boot2 = await mongoPersistence.hydrateAll({
       repository: repo,
       userAuthStore,
@@ -814,8 +820,8 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
     });
     await mongoPersistence.flush();
 
-    expect(boot2.minigamesLoaded).toBe(25);
-    expect(entries).toHaveLength(25);
+    expect(boot2.minigamesLoaded).toBe(29);
+    expect(entries).toHaveLength(29);
   });
 
   it('6) E2E through DiscordAccountEngine: answers plain-text SótanoBot trivia "🌍 Trivia de Cultura General\\nPregunta: ¿Quién pintó La última cena?" instantaneously via REST without 5s wait or typing delay, and solves+caches unknown question with Gemini without race conditions', async () => {

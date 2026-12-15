@@ -7,6 +7,7 @@ import {
 } from '../../core/commandContext.js';
 import { BaseCommandModule, type CommandExecutionResult } from '../../core/commandModule.js';
 import type { BotMessage } from '../../core/interactionHelper.js';
+import { BUILTIN_MINIGAMES } from '../../data/minigamesData.js';
 import type { BotCommand } from '../../data/models.js';
 import type { MongoPersistenceService } from '../../db/mongoPersistenceService.js';
 import {
@@ -55,7 +56,7 @@ export interface MinigameHandleResult {
   type: MinigameType | null;
   answered: boolean;
   answeredVia?: 'chat' | 'button';
-  answerSource?: 'cache' | 'mongodb' | 'gemini';
+  answerSource?: 'builtin' | 'cache' | 'mongodb' | 'gemini';
   clickedCustomId?: string | null;
   answer?: string;
   matchedKey?: string;
@@ -176,6 +177,7 @@ export class MinigameAutoResponder extends EventEmitter {
   private readonly geminiTimeoutMs: number;
   private readonly answerDelayMs: number;
   private readonly lastQuestionTtlMs: number;
+  private readonly useBuiltinDictionary: boolean;
   private readonly answeredMessageKeys = new Set<string>();
   private readonly reportedUnknownKeys = new Set<string>();
   private readonly inFlightGeminiKeys = new Set<string>();
@@ -193,6 +195,8 @@ export class MinigameAutoResponder extends EventEmitter {
       answerDelayMs?: number;
       /** Retention window in ms for `lastQuestionByChannel` (default: 30000ms, minimum 25000ms). */
       lastQuestionTtlMs?: number;
+      /** Whether to check `BUILTIN_MINIGAMES` first in memory (default: true). */
+      useBuiltinDictionary?: boolean;
     } = {},
   ) {
     super();
@@ -206,6 +210,7 @@ export class MinigameAutoResponder extends EventEmitter {
       MIN_LAST_QUESTION_TTL_MS,
       options.lastQuestionTtlMs ?? DEFAULT_LAST_QUESTION_TTL_MS,
     );
+    this.useBuiltinDictionary = options.useBuiltinDictionary ?? true;
   }
 
   getPendingUnknownQuestions(): UnknownMinigameQuestionEvent[] {
@@ -405,8 +410,12 @@ export class MinigameAutoResponder extends EventEmitter {
     const parsedExact = parseSotanoMinigameMessage(message);
     const detectedFromMessage = parsedExact?.category ?? detectMinigameType(message);
     const preferredType = detectedFromMessage ?? options.expectedType ?? null;
+    const builtinMatch =
+      this.useBuiltinDictionary && !this.customDictionary
+        ? findMinigameAnswer(message, preferredType, BUILTIN_MINIGAMES)
+        : null;
     const match = findMinigameAnswer(message, preferredType, this.getActiveDictionary());
-    const effectiveType = match?.type ?? detectedFromMessage;
+    const effectiveType = builtinMatch?.type ?? match?.type ?? detectedFromMessage;
 
     if (!effectiveType) {
       return {
@@ -450,8 +459,22 @@ export class MinigameAutoResponder extends EventEmitter {
       };
     }
 
-    // 1. When MongoDB Atlas is active, check `MinigameEntry` directly first by normalizedQuestion
-    // so manual edits, bulk imports, or auto-learned updates from web/other instances apply immediately.
+    // 1. Priority #1: Built-in dictionary compiled directly into source code (`BUILTIN_MINIGAMES`)
+    if (builtinMatch) {
+      this.rememberBounded(this.answeredMessageKeys, dedupKey);
+      return this.deliverAnswer({
+        type: builtinMatch.type,
+        answer: builtinMatch.answer,
+        matchedKey: builtinMatch.matchedKey,
+        matchMode: `builtin:${builtinMatch.matchMode}`,
+        answerSource: 'builtin',
+        eventType,
+        message,
+        context,
+      });
+    }
+
+    // 2. Priority #2: Direct MongoDB Atlas lookup (`MinigameEntry`) for manually added / auto-learned answers
     if (this.mongoPersistence?.isActive() && !this.customDictionary) {
       try {
         const dbEntry = await this.mongoPersistence.findMinigameEntry(effectiveType, compactQuestion);
@@ -490,7 +513,7 @@ export class MinigameAutoResponder extends EventEmitter {
       });
     }
 
-    // 1b. Direct MongoDB lookup fallback when customDictionary was provided
+    // 2b. Direct MongoDB lookup fallback when customDictionary was provided
     if (this.mongoPersistence?.isActive() && this.customDictionary) {
       try {
         const dbEntry = await this.mongoPersistence.findMinigameEntry(effectiveType, compactQuestion);
@@ -701,7 +724,7 @@ export class MinigameAutoResponder extends EventEmitter {
     answer: string;
     matchedKey: string;
     matchMode: string;
-    answerSource: 'cache' | 'mongodb' | 'gemini';
+    answerSource: 'builtin' | 'cache' | 'mongodb' | 'gemini';
     eventType: 'MESSAGE_CREATE' | 'MESSAGE_UPDATE';
     message: BotMessage;
     context: CommandContext;

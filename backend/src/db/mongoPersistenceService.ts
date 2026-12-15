@@ -1267,6 +1267,45 @@ export class MongoPersistenceService {
   }
 
   /**
+   * Reads raw MinigameEntry records (including `source`) directly from MongoDB Atlas.
+   */
+  async getAllMinigameEntryRecords(): Promise<
+    Array<{
+      category: MinigameType;
+      question: string;
+      answer: string;
+      normalizedQuestion: string;
+      source: MinigameEntrySource;
+    }>
+  > {
+    if (!this.isActive()) return [];
+    const docs = await this.models.MinigameEntry.find({});
+    const result: Array<{
+      category: MinigameType;
+      question: string;
+      answer: string;
+      normalizedQuestion: string;
+      source: MinigameEntrySource;
+    }> = [];
+    for (const doc of docs) {
+      if (MINIGAME_TYPES.includes(doc.category) && doc.question?.trim() && doc.answer?.trim()) {
+        const cleanQ = doc.question.trim();
+        result.push({
+          category: doc.category,
+          question: cleanQ,
+          answer: doc.answer.trim(),
+          normalizedQuestion:
+            doc.normalizedQuestion?.trim() ||
+            normalizeMinigameKey(doc.category, cleanQ) ||
+            cleanQ.toLowerCase(),
+          source: doc.source ?? 'manual',
+        });
+      }
+    }
+    return result;
+  }
+
+  /**
    * Reads the entire MinigameEntry dictionary directly from MongoDB Atlas.
    */
   async getAllMinigameEntries(): Promise<MinigameDictionary> {

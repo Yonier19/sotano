@@ -5,12 +5,16 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { BotMessage, DiscordButtonComponent } from '../../core/interactionHelper.js';
 import {
+  BUILTIN_MINIGAMES,
+  BUILTIN_MINIGAME_LIST,
+} from '../../data/minigamesData.js';
+import {
   extractOfficialAnswerFromResult,
   isIrrelevantSotanoText,
   stripSotanoMarkdown,
 } from './sotanoMessageFilter.js';
 
-export { extractOfficialAnswerFromResult, isIrrelevantSotanoText };
+export { BUILTIN_MINIGAMES, BUILTIN_MINIGAME_LIST, extractOfficialAnswerFromResult, isIrrelevantSotanoText };
 
 export type MinigameType = 'trivia' | 'emoji' | 'pelicula' | 'anime';
 
@@ -32,140 +36,16 @@ export interface MinigameSeedEntry {
 }
 
 /**
- * Semilla inicial oficial de 25 respuestas reales de SótanoBot (12 originales + 13 trivia),
+ * Semilla inicial oficial de 29 respuestas reales de SótanoBot derivada de `BUILTIN_MINIGAMES`,
  * precargada en MongoDB (`MinigameEntry`) al iniciar sin duplicar registros existentes.
  */
-export const INITIAL_MINIGAME_SEED: readonly MinigameSeedEntry[] = [
-  {
-    category: 'pelicula',
-    question: 'Un ex-marine parapléjico controla un cuerpo biológico azul en el planeta Pandora.',
-    answer: 'Avatar',
-  },
-  {
-    category: 'pelicula',
-    question:
-      'Un niño es olvidado accidentalmente por su familia en Navidad y defiende su casa de dos ladrones.',
-    answer: 'Mi Pobre Angelito',
-  },
-  {
-    category: 'pelicula',
-    question:
-      'Un arqueólogo aventurero busca reliquias históricas usando un sombrero Fedora y un látigo.',
-    answer: 'Indiana Jones',
-  },
-  {
-    category: 'anime',
-    question:
-      'Dos hermanos alquimistas buscan la Piedra Filosofal tras perder partes de sus cuerpos.',
-    answer: 'Fullmetal Alchemist',
-  },
-  {
-    category: 'anime',
-    question: 'Un niño sale de su isla para hacer el examen de Cazador y encontrar a su padre.',
-    answer: 'Hunter X Hunter',
-  },
-  {
-    category: 'anime',
-    question:
-      'Cazarrecompensas espaciales viajan en la nave Bebop atrapando criminales por todo el sistema solar.',
-    answer: 'Cowboy Bebop',
-  },
-  {
-    category: 'trivia',
-    question: '¿Quién pintó La última cena?',
-    answer: 'Leonardo Da Vinci',
-  },
-  {
-    category: 'trivia',
-    question: '¿Cuál es la moneda oficial del Reino Unido?',
-    answer: 'Libra esterlina',
-  },
-  {
-    category: 'trivia',
-    question: '¿Cuál es el mamífero más grande del planeta?',
-    answer: 'Ballena',
-  },
-  {
-    category: 'trivia',
-    question: '¿Quién es el autor de La Odisea?',
-    answer: 'Homero',
-  },
-  {
-    category: 'trivia',
-    question: '¿Quién descubrió la penicilina?',
-    answer: 'Alexander Fleming',
-  },
-  {
-    category: 'trivia',
-    question: '¿Cuál es el planeta más grande del sistema solar?',
-    answer: 'Júpiter',
-  },
-  {
-    category: 'trivia',
-    question: '¿Cuál es el elemento químico cuyo símbolo es Au?',
-    answer: 'Oro',
-  },
-  {
-    category: 'trivia',
-    question: '¿Cómo se llama el proceso por el que las plantas fabrican su alimento?',
-    answer: 'Fotosíntesis',
-  },
-  {
-    category: 'trivia',
-    question: '¿Cuántos corazones tiene un pulpo?',
-    answer: '3',
-  },
-  {
-    category: 'trivia',
-    question: '¿Cuál es el país más grande del mundo en superficie?',
-    answer: 'Rusia',
-  },
-  {
-    category: 'trivia',
-    question: '¿Cuál es el metal líquido a temperatura ambiente?',
-    answer: 'Mercurio',
-  },
-  {
-    category: 'trivia',
-    question: '¿Cuántos huesos tiene el cuerpo humano adulto?',
-    answer: '206',
-  },
-  {
-    category: 'trivia',
-    question: '¿Quién pintó el Guernica?',
-    answer: 'Pablo Picasso',
-  },
-  {
-    category: 'trivia',
-    question: '¿Qué planeta es conocido como el planeta rojo?',
-    answer: 'Marte',
-  },
-  {
-    category: 'trivia',
-    question: '¿Cuántos lados tiene un heptágono?',
-    answer: '7',
-  },
-  {
-    category: 'trivia',
-    question: '¿Cuál es el elemento químico con símbolo Fe?',
-    answer: 'Hierro',
-  },
-  {
-    category: 'emoji',
-    question: '🦇 🚗 🃏 🌃',
-    answer: 'Batman',
-  },
-  {
-    category: 'emoji',
-    question: '🦖 🏝️ 🧬 🚙',
-    answer: 'Jurassic Park',
-  },
-  {
-    category: 'emoji',
-    question: '🏐 🐦‍⬛ 🧡 🤾‍♂️',
-    answer: 'Haikyuu',
-  },
-];
+export const INITIAL_MINIGAME_SEED: readonly MinigameSeedEntry[] = BUILTIN_MINIGAME_LIST.map(
+  ({ category, question, answer }) => ({
+    category,
+    question,
+    answer,
+  }),
+);
 
 const EMPTY_DICTIONARY: MinigameDictionary = {
   trivia: {},

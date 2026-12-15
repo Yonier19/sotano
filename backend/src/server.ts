@@ -8,8 +8,11 @@ import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
 import { WebSocket, WebSocketServer } from 'ws';
 import { z } from 'zod';
 import {
+  BUILTIN_MINIGAMES,
   MINIGAME_TYPES,
   defaultMinigameDictionaryStore,
+  normalizeMinigameKey,
+  type MinigameDictionary,
   type MinigameDictionaryStore,
   type MinigameType,
 } from './commands/minigames/minigame-answers.js';
@@ -2006,25 +2009,106 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
     };
   });
 
-  // --- Editable Minigames / Trivia DB (MongoDB Atlas `MinigameEntry` authoritative) & Live Learning ---
+  // --- Editable Minigames / Trivia DB (BUILTIN_MINIGAMES + MongoDB Atlas `MinigameEntry`) & Live Learning ---
 
-  async function readFreshMinigameDictionary() {
+  interface CombinedMinigameItem {
+    category: MinigameType;
+    question: string;
+    answer: string;
+    source: 'builtin' | 'manual' | 'gemini' | 'auto-learned';
+  }
+
+  async function readCombinedMinigames(): Promise<{
+    dictionary: MinigameDictionary;
+    items: CombinedMinigameItem[];
+  }> {
+    const dictionary: MinigameDictionary = {
+      trivia: {},
+      emoji: {},
+      pelicula: {},
+      anime: {},
+    };
+    const byNormKey = new Map<string, CombinedMinigameItem>();
+
+    // 1. Seed response with BUILTIN_MINIGAMES marked `source: "builtin"`
+    for (const category of MINIGAME_TYPES) {
+      for (const [question, answer] of Object.entries(BUILTIN_MINIGAMES[category] ?? {})) {
+        const cleanQ = question.trim();
+        const cleanA = answer.trim();
+        if (!cleanQ || !cleanA) continue;
+        const normKey = `${category}::${normalizeMinigameKey(category, cleanQ) || cleanQ.toLowerCase()}`;
+        byNormKey.set(normKey, {
+          category,
+          question: cleanQ,
+          answer: cleanA,
+          source: 'builtin',
+        });
+      }
+    }
+
+    // 2. Overlay entries from MongoDB (when active) or local dictionary store
     if (mongoPersistence.isActive()) {
-      const fromDb = await mongoPersistence.getAllMinigameEntries();
-      const flat: Array<{ category: MinigameType; question: string; answer: string }> = [];
-      for (const category of MINIGAME_TYPES) {
-        for (const [question, answer] of Object.entries(fromDb[category])) {
-          flat.push({ category, question, answer });
+      const dbRecords = await mongoPersistence.getAllMinigameEntryRecords();
+      for (const rec of dbRecords) {
+        const normKey = `${rec.category}::${rec.normalizedQuestion}`;
+        const existing = byNormKey.get(normKey);
+        if (!existing) {
+          byNormKey.set(normKey, {
+            category: rec.category,
+            question: rec.question,
+            answer: rec.answer,
+            source: rec.source,
+          });
+        } else if (existing.answer !== rec.answer) {
+          // Preserve customized answer from MongoDB while keeping normalized key deduplicated
+          byNormKey.set(normKey, {
+            category: rec.category,
+            question: rec.question,
+            answer: rec.answer,
+            source: rec.source,
+          });
         }
       }
-      minigameDictionaryStore.hydrateFromEntries(flat);
-      return fromDb;
+    } else {
+      const localAll = minigameDictionaryStore.getAll();
+      for (const category of MINIGAME_TYPES) {
+        for (const [question, answer] of Object.entries(localAll[category] ?? {})) {
+          const cleanQ = question.trim();
+          const cleanA = answer.trim();
+          if (!cleanQ || !cleanA) continue;
+          const normKey = `${category}::${normalizeMinigameKey(category, cleanQ) || cleanQ.toLowerCase()}`;
+          const existing = byNormKey.get(normKey);
+          if (!existing || existing.answer !== cleanA) {
+            byNormKey.set(normKey, {
+              category,
+              question: cleanQ,
+              answer: cleanA,
+              source: 'manual',
+            });
+          }
+        }
+      }
     }
-    return minigameDictionaryStore.getAll();
+
+    const items = Array.from(byNormKey.values());
+    for (const item of items) {
+      dictionary[item.category][item.question] = item.answer;
+    }
+
+    if (mongoPersistence.isActive()) {
+      minigameDictionaryStore.hydrateFromEntries(items);
+    }
+
+    return { dictionary, items };
+  }
+
+  async function readFreshMinigameDictionary(): Promise<MinigameDictionary> {
+    const { dictionary } = await readCombinedMinigames();
+    return dictionary;
   }
 
   app.get('/api/minigames', async () => {
-    const dictionary = await readFreshMinigameDictionary();
+    const { dictionary, items } = await readCombinedMinigames();
     const counts: Record<MinigameType, number> = {
       trivia: Object.keys(dictionary.trivia).length,
       emoji: Object.keys(dictionary.emoji).length,
@@ -2034,6 +2118,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
     const totalCount = counts.trivia + counts.emoji + counts.pelicula + counts.anime;
     return {
       dictionary,
+      entries: items,
       counts,
       totalCount,
       source: mongoPersistence.isActive() ? 'mongodb' : 'local',
@@ -2041,9 +2126,10 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
   });
 
   app.get('/api/minigames/dictionary', async () => {
-    const dictionary = await readFreshMinigameDictionary();
+    const { dictionary, items } = await readCombinedMinigames();
     return {
       dictionary,
+      entries: items,
       filePath: mongoPersistence.isActive() ? 'mongodb:minigame_entries' : minigameDictionaryStore.filePath,
       source: mongoPersistence.isActive() ? 'mongodb' : 'local',
     };
@@ -2249,12 +2335,12 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
         error: 'Categoría inválida. Usa: trivia, emoji, pelicula o anime.',
       });
     }
-    const entries = mongoPersistence.isActive()
-      ? await mongoPersistence.getMinigameEntriesByCategory(parsedCat.data)
-      : minigameDictionaryStore.getCategory(parsedCat.data);
+    const { dictionary, items } = await readCombinedMinigames();
+    const entries = dictionary[parsedCat.data];
     return {
       category: parsedCat.data,
       entries,
+      items: items.filter((i) => i.category === parsedCat.data),
       count: Object.keys(entries).length,
       source: mongoPersistence.isActive() ? 'mongodb' : 'local',
     };

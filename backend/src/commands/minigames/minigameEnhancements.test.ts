@@ -18,14 +18,18 @@ import {
   type MongoPersistenceModels,
 } from '../../db/mongoPersistenceService.js';
 import { DiagnosticEngine } from '../../diagnostic/diagnosticEngine.js';
+import mongoose from 'mongoose';
 import type { IMinigameEntry } from '../../models/MinigameEntry.js';
+import type { IUser } from '../../models/User.js';
 import { HybridAutoRepairManager } from '../../network/autoRepairManager.js';
 import { DiscordAccountEngine } from '../../network/discordAccountEngine.js';
 import { ExtraLifeManager } from '../../network/extraLifeManager.js';
 import { GolemManager } from '../../network/golemManager.js';
 import { NetworkInteractionHelper } from '../../network/interactionHelper.js';
 import { NetworkMissionManager } from '../../network/missionManager.js';
+import { createServer } from '../../server.js';
 import {
+  BUILTIN_MINIGAMES,
   INITIAL_MINIGAME_SEED,
   MinigameDictionaryStore,
   extractOfficialAnswerFromResult,
@@ -43,12 +47,43 @@ import {
 
 function createMinigameMongoMock() {
   const entries: IMinigameEntry[] = [];
+  const users: Array<IUser & { _id: mongoose.Types.ObjectId }> = [];
 
   const models: MongoPersistenceModels = {
     User: {
-      find: async () => [],
-      findOne: async () => null,
-      findOneAndUpdate: async () => null,
+      find: async () => [...users],
+      findOne: async (filter) =>
+        users.find((u) =>
+          Object.entries(filter).every(
+            ([k, v]) => (u as unknown as Record<string, unknown>)[k] === v,
+          ),
+        ) ?? null,
+      create: async (doc) => {
+        const created = {
+          ...(doc as IUser),
+          _id: new mongoose.Types.ObjectId(),
+        };
+        users.push(created);
+        return created;
+      },
+      findOneAndUpdate: async (filter, update) => {
+        const $set = (update.$set ?? {}) as Partial<IUser>;
+        const existing = users.find((u) =>
+          Object.entries(filter).every(
+            ([k, v]) => (u as unknown as Record<string, unknown>)[k] === v,
+          ),
+        );
+        if (existing) {
+          Object.assign(existing, $set);
+          return existing;
+        }
+        const created = {
+          ...($set as IUser),
+          _id: new mongoose.Types.ObjectId(),
+        };
+        users.push(created);
+        return created;
+      },
       updateOne: async () => ({ matchedCount: 0 }),
     },
     AccountProfile: {
@@ -657,5 +692,210 @@ describe('Farmea Minigames Enhancements (13 Trivia Seed, 1000ms Delay, 20s Auto-
         content: '🎉 ¡Excelente! Era Jurassic Park (+5,211 Sotcoins).',
       }),
     ).toBe(false);
+  });
+
+  it('5) prioritizes BUILTIN_MINIGAMES -> MongoDB -> Gemini with 1000ms delay and merges builtin (source: "builtin") with MongoDB in GET /api/minigames', async () => {
+    expect(Object.keys(BUILTIN_MINIGAMES.trivia)).toHaveLength(17);
+    expect(Object.keys(BUILTIN_MINIGAMES.pelicula)).toHaveLength(4);
+    expect(Object.keys(BUILTIN_MINIGAMES.anime)).toHaveLength(4);
+    expect(Object.keys(BUILTIN_MINIGAMES.emoji)).toHaveLength(4);
+
+    const { entries, models } = createMinigameMongoMock();
+    // Seed only 1 custom MongoDB entry (NOT in BUILTIN_MINIGAMES)
+    entries.push({
+      category: 'trivia',
+      normalizedQuestion: normalizeMinigameKey('trivia', '¿Cuál es la capital de Egipto?'),
+      question: '¿Cuál es la capital de Egipto?',
+      answer: 'El Cairo',
+      source: 'manual',
+    });
+
+    const mongoPersistence = new MongoPersistenceService({ enabled: true, models });
+    const findSpy = vi.spyOn(mongoPersistence, 'findMinigameEntry');
+
+    const repo = new LocalRepository({
+      configFilePath: path.join(tempDir, 'state-prio.json'),
+      secretStore: new InMemorySecretStore(),
+    });
+    await repo.init();
+    const account = makeAccount();
+    const mgCommands = makeMinigameCommands();
+    await repo.updateState((s) => ({
+      ...s,
+      dryRun: true,
+      accounts: [account],
+      commands: mgCommands,
+    }));
+
+    const liveLogs = new LiveLogStore();
+    const diagnostics = new DiagnosticEngine();
+    const dictStore = new MinigameDictionaryStore({
+      filePath: path.join(tempDir, 'minigames-prio.json'),
+      initialDictionary: { trivia: {}, emoji: {}, pelicula: {}, anime: {} },
+    });
+
+    const geminiMock = vi.fn().mockResolvedValue({ answer: 'Tokio' });
+    const responder = new MinigameAutoResponder({
+      dictionaryStore: dictStore,
+      mongoPersistence,
+      geminiSolver: geminiMock,
+      answerDelayMs: 1_000,
+    });
+
+    const sent: string[] = [];
+    const makeCtx = () =>
+      createCommandContext({
+        account,
+        command: mgCommands[0]!,
+        repository: repo,
+        liveLogStore: liveLogs,
+        diagnosticEngine: diagnostics,
+        minigameResponder: responder,
+        interactionHelper: new InteractionHelper(),
+        autoRepairManager: new DefaultAutoRepairManager(),
+        missionManager: new DefaultMissionManager(),
+        sendMessage: async (content) => {
+          sent.push(content);
+          return null;
+        },
+        waitForNekotinaResponse: async () => null,
+      });
+
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+
+    // Priority 1: BUILTIN_MINIGAMES (resolved directly from source code without hitting MongoDB or Gemini)
+    const p1 = responder.handleMessageEvent(
+      'MESSAGE_CREATE',
+      {
+        id: 'prio-builtin-1',
+        channelId: account.channelId,
+        authorId: '777000999',
+        authorBot: true,
+        content: '🌍 Trivia de Cultura General\nPregunta: ¿Quién compuso la Novena Sinfonía?',
+        embeds: [],
+      },
+      makeCtx(),
+    );
+    await vi.advanceTimersByTimeAsync(999);
+    expect(sent).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    const r1 = await p1;
+    expect(r1.answered).toBe(true);
+    expect(r1.answer).toBe('Ludwig van Beethoven');
+    expect(r1.answerSource).toBe('builtin');
+    expect(findSpy).not.toHaveBeenCalled();
+    expect(geminiMock).not.toHaveBeenCalled();
+
+    // Switch back to real timers before MongoDB/Gemini paths that perform async disk I/O + 1000ms delay
+    vi.useRealTimers();
+
+    // Priority 2: MongoDB MinigameEntry (not in BUILTIN_MINIGAMES, resolved from Atlas without Gemini)
+    const t2Start = Date.now();
+    const r2 = await responder.handleMessageEvent(
+      'MESSAGE_CREATE',
+      {
+        id: 'prio-mongo-2',
+        channelId: account.channelId,
+        authorId: '777000999',
+        authorBot: true,
+        content: '🌍 Trivia de Cultura General\nPregunta: ¿Cuál es la capital de Egipto?',
+        embeds: [],
+      },
+      makeCtx(),
+    );
+    expect(Date.now() - t2Start).toBeGreaterThanOrEqual(950);
+    expect(r2.answered).toBe(true);
+    expect(r2.answer).toBe('El Cairo');
+    expect(r2.answerSource).toBe('mongodb');
+    expect(findSpy).toHaveBeenCalledTimes(1);
+    expect(geminiMock).not.toHaveBeenCalled();
+
+    // Priority 3: Gemini fallback (not in BUILTIN_MINIGAMES nor MongoDB) -> saves to MongoDB
+    const t3Start = Date.now();
+    const r3 = await responder.handleMessageEvent(
+      'MESSAGE_CREATE',
+      {
+        id: 'prio-gemini-3',
+        channelId: account.channelId,
+        authorId: '777000999',
+        authorBot: true,
+        content: '🌍 Trivia de Cultura General\nPregunta: ¿Cuál es la capital de Japón?',
+        embeds: [],
+      },
+      makeCtx(),
+    );
+    expect(Date.now() - t3Start).toBeGreaterThanOrEqual(950);
+    await mongoPersistence.flush();
+    expect(r3.answered).toBe(true);
+    expect(r3.answer).toBe('Tokio');
+    expect(r3.answerSource).toBe('gemini');
+    expect(geminiMock).toHaveBeenCalledTimes(1);
+    expect(entries.some((e) => e.answer === 'Tokio' && e.source === 'gemini')).toBe(true);
+
+    const userAuthStore = new UserAuthStore({
+      filePath: path.join(tempDir, 'users-prio.json'),
+      secretStore: repo.getSecretStore(),
+    });
+    await userAuthStore.init();
+    const presetStore = new PresetStore({
+      filePath: path.join(tempDir, 'presets-prio.json'),
+    });
+    await presetStore.init();
+
+    // GET /api/minigames merges BUILTIN_MINIGAMES (source: "builtin") with MongoDB entries
+    const app = await createServer({
+      repository: repo,
+      liveLogStore: liveLogs,
+      scheduleStateStore: new ScheduleStateStore(),
+      diagnosticEngine: diagnostics,
+      minigameDictionaryStore: dictStore,
+      userAuthStore,
+      presetStore,
+      mongoPersistence,
+      serveFrontendStatic: false,
+    });
+    try {
+      const reg = await app.inject({
+        method: 'POST',
+        url: '/api/auth/register',
+        payload: { username: 'mg_viewer', password: 'Password123' },
+      });
+      expect(reg.statusCode, reg.body).toBe(201);
+      const jwt = (reg.json() as { token: string }).token;
+      const res = await app.inject({
+        method: 'GET',
+        url: '/api/minigames',
+        headers: { authorization: `Bearer ${jwt}` },
+      });
+      expect(res.statusCode, res.body).toBe(200);
+      const body = res.json() as {
+        dictionary: Record<string, Record<string, string>>;
+        entries: Array<{ category: string; question: string; answer: string; source: string }>;
+        totalCount: number;
+      };
+      expect(body.dictionary.trivia['¿Quién compuso la Novena Sinfonía?']).toBe(
+        'Ludwig van Beethoven',
+      );
+      expect(body.dictionary.pelicula['Un joven con bajo coeficiente intelectual corre por todo Estados Unidos viviendo grandes momentos históricos.']).toBe(
+        'Forrest Gump',
+      );
+      expect(body.dictionary.anime['Un niño huérfano sin magia recibe un grimorio de cinco hojas con un demonio antimagia.']).toBe(
+        'Black Clover',
+      );
+      expect(body.dictionary.emoji['🎸 💀 🌼 🇲🇽']).toBe('Coco');
+      expect(body.dictionary.trivia['¿Cuál es la capital de Egipto?']).toBe('El Cairo');
+
+      const beethovenItem = body.entries.find(
+        (item) => item.question === '¿Quién compuso la Novena Sinfonía?',
+      );
+      expect(beethovenItem?.source).toBe('builtin');
+
+      const egyptItem = body.entries.find(
+        (item) => item.question === '¿Cuál es la capital de Egipto?',
+      );
+      expect(egyptItem?.source).toBe('manual');
+    } finally {
+      await app.close();
+    }
   });
 });

@@ -7,3 +7,4 @@ export * from './sotanoBalanceStore.js';
 export * from './localRepository.js';
 export * from './userAuthStore.js';
 export * from './presetStore.js';
+export * from './minigamesData.js';
