@@ -128,6 +128,7 @@ export interface SotanoSocketState {
   dismissCaptchaAlert: (accountId: string) => void;
   dismissPendingMinigameQuestion: (id: string) => void;
   refreshState: () => Promise<void>;
+  resetSessionData: () => void;
 }
 
 export function useSotanoSocket(authToken: string | null): SotanoSocketState {
@@ -243,15 +244,39 @@ export function useSotanoSocket(authToken: string | null): SotanoSocketState {
     setPendingMinigameQuestions((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
+  const resetSessionData = useCallback(() => {
+    for (const accId of pausedCaptchaIdsRef.current) {
+      toast.dismiss(`captcha-${accId}`);
+    }
+    toast.dismiss('ws-disconnected');
+    pausedCaptchaIdsRef.current = new Set();
+    latestCasinoNetRef.current = 0;
+    latestTotalBalanceRef.current = 0;
+    hadConnectedOnceRef.current = false;
+    stateRef.current = null;
+    setConnected(false);
+    setReconnecting(false);
+    setState(null);
+    setAccounts([]);
+    setTokenStatusByAccountId({});
+    setMineCountByAccountId({});
+    setServiceRunning(false);
+    setEngineStatuses([]);
+    setLogs([]);
+    setNextRunTimestamps({});
+    setIncidents([]);
+    setTerminal3('[TERMINAL 3 | SOTANO] unique=0 ERR=0 FEAT=0 UNH=0\nSTATUS: CLEAN');
+    setCasinoStats(null);
+    setSotanoBalances({});
+    setSessionHistory([]);
+    setCaptchaAlerts([]);
+    setPendingMinigameQuestions([]);
+  }, []);
+
   useEffect(() => {
+    // Always wipe previous session state in memory whenever the JWT token changes or clears
+    resetSessionData();
     if (!authToken) {
-      setConnected(false);
-      setReconnecting(false);
-      setState(null);
-      setAccounts([]);
-      setLogs([]);
-      setNextRunTimestamps({});
-      setPendingMinigameQuestions([]);
       return;
     }
     let active = true;
@@ -264,7 +289,7 @@ export function useSotanoSocket(authToken: string | null): SotanoSocketState {
     return () => {
       active = false;
     };
-  }, [applyEnvelope, authToken]);
+  }, [applyEnvelope, authToken, resetSessionData]);
 
   useEffect(() => {
     // Strictly block WebSocket connection until authenticated with a valid JWT
@@ -491,5 +516,6 @@ export function useSotanoSocket(authToken: string | null): SotanoSocketState {
     dismissCaptchaAlert,
     dismissPendingMinigameQuestion,
     refreshState,
+    resetSessionData,
   };
 }

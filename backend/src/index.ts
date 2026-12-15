@@ -1,24 +1,21 @@
+import './db/env.js';
 import path from 'node:path';
-import { defaultMinigameDictionaryStore } from './commands/minigames/minigame-answers.js';
+import { MinigameDictionaryStore } from './commands/minigames/minigame-answers.js';
 import { createDefaultCommandRegistry } from './core/commandRegistry.js';
 import { LiveLogStore } from './data/liveLogStore.js';
 import { LocalRepository } from './data/localRepository.js';
 import { PresetStore } from './data/presetStore.js';
 import { ScheduleStateStore } from './data/scheduleStateStore.js';
-import { FileSecureStorage } from './data/secureStorage.js';
+import { FileSecureStorage, InMemorySecretStore } from './data/secureStorage.js';
 import { UserAuthStore } from './data/userAuthStore.js';
 import {
   MongoPersistenceService,
   connectDatabase,
   disconnectDatabase,
-  loadBackendEnv,
 } from './db/index.js';
 import { DiagnosticEngine } from './diagnostic/diagnosticEngine.js';
 import { EngineManager } from './network/engineManager.js';
 import { createServer } from './server.js';
-
-// Load backend/.env before reading any environment variable
-loadBackendEnv();
 
 const PORT = Number(process.env.PORT ?? 3001);
 const HOST =
@@ -29,20 +26,26 @@ const DATA_DIR = process.env.DATA_DIR
   : path.resolve(process.cwd(), 'data');
 
 async function main(): Promise<void> {
-  // 1. Wait for MongoDB Atlas connection BEFORE starting DiscordAccountEngine & HTTP server.
-  // Fails fast with clear diagnostics if MONGODB_URI is set and Atlas cannot be reached.
+  // 1. Validate & await MongoDB Atlas connection BEFORE initializing stores, DiscordAccountEngine, or HTTP server.
+  // Throws an explicit fatal error if MONGODB_URI is missing unless ALLOW_LOCAL_DB=true is explicitly set.
+  const allowLocalFallback = process.env.ALLOW_LOCAL_DB === 'true';
   const mongoConnection = await connectDatabase({
-    required: Boolean(process.env.MONGODB_URI?.trim()),
+    required: !allowLocalFallback,
   });
 
-  const secretStore = new FileSecureStorage({
-    filePath: path.join(DATA_DIR, 'secrets.enc'),
-    keyFilePath: path.join(DATA_DIR, 'master.key'),
-  });
+  const useMongoOnly = Boolean(mongoConnection);
+
+  const secretStore = useMongoOnly
+    ? new InMemorySecretStore()
+    : new FileSecureStorage({
+        filePath: path.join(DATA_DIR, 'secrets.enc'),
+        keyFilePath: path.join(DATA_DIR, 'master.key'),
+      });
 
   const repository = new LocalRepository({
     configFilePath: path.join(DATA_DIR, 'state.json'),
     secretStore,
+    disableDiskPersistence: useMongoOnly,
   });
 
   await repository.init();
@@ -55,24 +58,29 @@ async function main(): Promise<void> {
   const userAuthStore = new UserAuthStore({
     filePath: path.join(DATA_DIR, 'users.json'),
     secretStore,
+    disableDiskPersistence: useMongoOnly,
   });
   await userAuthStore.init();
 
   const presetStore = new PresetStore({
     filePath: path.join(DATA_DIR, 'presets.json'),
+    disableDiskPersistence: useMongoOnly,
   });
   await presetStore.init();
 
   const liveLogStore = new LiveLogStore();
-  const scheduleStateStore = new ScheduleStateStore({
-    filePath: path.join(DATA_DIR, 'schedule-state.json'),
-  });
+  const scheduleStateStore = new ScheduleStateStore(
+    useMongoOnly ? {} : { filePath: path.join(DATA_DIR, 'schedule-state.json') },
+  );
   const diagnosticEngine = new DiagnosticEngine();
-  const minigameDictionaryStore = defaultMinigameDictionaryStore;
+  const minigameDictionaryStore = new MinigameDictionaryStore({
+    disableDiskPersistence: useMongoOnly,
+  });
 
-  // 2. Hydrate Users, AccountProfiles (isActive: true), Presets, MinigameEntries, and exact schedules from MongoDB
+  // 2. Hydrate Users, AccountProfiles, Presets, MinigameEntries, and schedules directly from MongoDB Atlas
+  // BEFORE creating DiscordAccountEngine or starting the HTTP server.
   const mongoPersistence = new MongoPersistenceService({
-    enabled: Boolean(mongoConnection),
+    enabled: useMongoOnly,
   });
 
   if (mongoPersistence.isActive()) {
@@ -85,7 +93,7 @@ async function main(): Promise<void> {
       commandRegistry,
     });
     console.log(
-      `[farmea-db] Hidratación completa: ${hydrated.usersLoaded} usuario(s), ${hydrated.activeAccountsLoaded} cuenta(s) activa(s), ${hydrated.presetsLoaded} preset(s), ${hydrated.minigamesLoaded} minijuego(s), ${hydrated.schedulesRestored} temporizador(es).`,
+      `[farmea-db] Hidratación desde MongoDB Atlas (${mongoConnection?.connection.name || 'farmea'}): ${hydrated.usersLoaded} usuario(s), ${hydrated.activeAccountsLoaded} cuenta(s) activa(s), ${hydrated.presetsLoaded} preset(s), ${hydrated.minigamesLoaded} minijuego(s), ${hydrated.schedulesRestored} temporizador(es).`,
     );
   }
 

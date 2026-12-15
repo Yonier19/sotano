@@ -1,8 +1,22 @@
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { isIrrelevantSotanoText } from '../commands/minigames/sotanoMessageFilter.js';
 import { ConsoleLogSchema, type ConsoleLog, type ConsoleLogLevel } from './models.js';
 
 export const DEFAULT_MAX_LOGS = 400;
+
+const STRUCTURED_SOTANO_COMMAND_SOURCES = new Set([
+  'sotano-work',
+  'sotano-cofre',
+  'sotano-daily',
+  'sotano-dep',
+  'sotano-bal',
+  'sotano-shop',
+  'sotano-buy',
+  'spaceman',
+  'blackjack',
+  'ruleta',
+]);
 
 export interface ConsoleLogInput {
   id?: string;
@@ -54,6 +68,12 @@ export class LiveLogStore extends EventEmitter {
       message: input.message,
       metadata: input.metadata,
     });
+
+    const sourceLower = entry.source.trim().toLowerCase();
+    const allowStructuredCommandLog = STRUCTURED_SOTANO_COMMAND_SOURCES.has(sourceLower);
+    if (isIrrelevantSotanoText(entry.message, { allowStructuredCommandLog })) {
+      return entry;
+    }
 
     if (this.count < this.maxEntries) {
       const index = (this.head + this.count) % this.maxEntries;

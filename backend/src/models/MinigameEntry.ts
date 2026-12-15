@@ -1,7 +1,7 @@
 import mongoose, { Schema, type HydratedDocument, type Model } from 'mongoose';
 
 export type MinigameCategory = 'trivia' | 'emoji' | 'pelicula' | 'anime';
-export type MinigameEntrySource = 'gemini' | 'manual';
+export type MinigameEntrySource = 'gemini' | 'manual' | 'auto-learned';
 
 export interface IMinigameEntry {
   category: MinigameCategory;
@@ -41,7 +41,7 @@ const MinigameEntrySchema = new Schema<IMinigameEntry>(
     },
     source: {
       type: String,
-      enum: ['gemini', 'manual'],
+      enum: ['gemini', 'manual', 'auto-learned'],
       default: 'manual',
     },
   },

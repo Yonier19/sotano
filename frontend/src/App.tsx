@@ -16,7 +16,12 @@ import {
   X,
 } from 'lucide-react';
 import { Toaster, toast } from 'sonner';
-import { getStoredAuthToken, setStoredAuthToken, sotanoApi } from './api';
+import {
+  clearAllClientSessionStorage,
+  getStoredAuthToken,
+  setStoredAuthToken,
+  sotanoApi,
+} from './api';
 import { Badge } from './components/ui/badge';
 import { Button } from './components/ui/button';
 import { TooltipProvider } from './components/ui/tooltip';
@@ -44,10 +49,24 @@ const BASE_NAV_ITEMS: Array<{ id: NavTab; label: string; subtitle: string; icon:
 
 const ADMIN_NAV_ITEM: { id: NavTab; label: string; subtitle: string; icon: typeof Home } = {
   id: 'admin',
-  label: 'Admin',
-  subtitle: 'Auditoría de usuarios, Gateway y métricas',
+  label: 'Panel Admin',
+  subtitle: 'Gestión de usuarios, roles, Gateway y métricas globales',
   icon: Shield,
 };
+
+function readTabFromPathname(): NavTab {
+  if (typeof window === 'undefined') return 'home';
+  const path = window.location.pathname.replace(/\/+$/, '') || '/';
+  if (path === '/admin') return 'admin';
+  if (path === '/commands') return 'commands';
+  if (path === '/console') return 'console';
+  if (path === '/settings') return 'settings';
+  return 'home';
+}
+
+function tabToPathname(tab: NavTab): string {
+  return tab === 'home' ? '/' : `/${tab}`;
+}
 
 export default function App() {
   const [authChecking, setAuthChecking] = useState(true);
@@ -56,10 +75,41 @@ export default function App() {
   const [hasUsers, setHasUsers] = useState(true);
 
   const socket = useSotanoSocket(authUser ? authToken : null);
-  const [activeTab, setActiveTab] = useState<NavTab>('home');
+  const [activeTab, setActiveTab] = useState<NavTab>(() => readTabFromPathname());
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const [busyService, setBusyService] = useState(false);
   const [busyDryRun, setBusyDryRun] = useState(false);
+
+  const navigateTab = useCallback(
+    (nextTab: NavTab, options?: { replace?: boolean }) => {
+      const safeTab: NavTab = nextTab === 'admin' && authUser?.role !== 'admin' ? 'home' : nextTab;
+      setActiveTab(safeTab);
+      if (typeof window !== 'undefined') {
+        const targetPath = tabToPathname(safeTab);
+        if (window.location.pathname !== targetPath) {
+          if (options?.replace) {
+            window.history.replaceState(null, '', targetPath);
+          } else {
+            window.history.pushState(null, '', targetPath);
+          }
+        }
+      }
+    },
+    [authUser?.role],
+  );
+
+  useEffect(() => {
+    const onPopState = () => {
+      const requested = readTabFromPathname();
+      if (requested === 'admin' && authUser?.role !== 'admin') {
+        navigateTab('home', { replace: true });
+      } else {
+        setActiveTab(requested);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [authUser?.role, navigateTab]);
 
   useEffect(() => {
     let active = true;
@@ -96,11 +146,19 @@ export default function App() {
     [authUser?.role],
   );
 
+  // Strict RBAC route guard: non-admin users accessing /admin are redirected immediately to /
   useEffect(() => {
+    if (authChecking) return;
     if (activeTab === 'admin' && authUser?.role !== 'admin') {
       setActiveTab('home');
+      if (typeof window !== 'undefined' && window.location.pathname === '/admin') {
+        window.history.replaceState(null, '', '/');
+      }
+      if (authUser) {
+        toast.warning('Acceso restringido: el Panel Admin es exclusivo para administradores.');
+      }
     }
-  }, [activeTab, authUser?.role]);
+  }, [activeTab, authChecking, authUser]);
 
   const handleLogout = async () => {
     try {
@@ -108,11 +166,17 @@ export default function App() {
     } catch {
       // Ignore network error on logout
     }
-    setStoredAuthToken(null);
+    toast.dismiss();
+    clearAllClientSessionStorage();
+    socket.resetSessionData();
+    setSelectedAccountId(null);
     setAuthToken(null);
     setAuthUser(null);
     setActiveTab('home');
-    toast.info('Sesión cerrada');
+    if (typeof window !== 'undefined' && window.location.pathname !== '/') {
+      window.history.replaceState(null, '', '/');
+    }
+    toast.info('Sesión cerrada y caché local limpiada');
   };
 
   const dryRun = socket.state?.dryRun ?? false;
@@ -127,10 +191,13 @@ export default function App() {
     [activeTab, navItems],
   );
 
-  const handleOpenAccountCommands = useCallback((accountId: string) => {
-    setSelectedAccountId(accountId);
-    setActiveTab('commands');
-  }, []);
+  const handleOpenAccountCommands = useCallback(
+    (accountId: string) => {
+      setSelectedAccountId(accountId);
+      navigateTab('commands');
+    },
+    [navigateTab],
+  );
 
   const handleToggleService = async () => {
     setBusyService(true);
@@ -177,9 +244,20 @@ export default function App() {
         <LoginPage
           hasUsers={hasUsers}
           onAuthenticated={(token, user) => {
+            // Wipe any stale in-memory state from a prior user before entering the new session
+            socket.resetSessionData();
+            setSelectedAccountId(null);
+            setStoredAuthToken(token);
             setAuthToken(token);
             setAuthUser(user);
             setHasUsers(true);
+            const initialTab = readTabFromPathname();
+            if (initialTab === 'admin' && user.role !== 'admin') {
+              setActiveTab('home');
+              if (typeof window !== 'undefined') {
+                window.history.replaceState(null, '', '/');
+              }
+            }
           }}
         />
         <Toaster theme="dark" position="bottom-right" richColors />
@@ -203,14 +281,14 @@ export default function App() {
           </div>
 
           <nav className="flex-1 space-y-1 p-2.5">
-            {navItems.map((item) => {
+            {BASE_NAV_ITEMS.map((item) => {
               const Icon = item.icon;
               const isActive = activeTab === item.id;
               return (
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setActiveTab(item.id)}
+                  onClick={() => navigateTab(item.id)}
                   className={cn(
                     'flex w-full items-center justify-between rounded-xl px-3 py-2 text-xs font-medium transition-all active:scale-95',
                     isActive
@@ -239,6 +317,40 @@ export default function App() {
                 </button>
               );
             })}
+
+            {authUser.role === 'admin' && (
+              <div className="pt-3">
+                <div className="mb-1.5 flex items-center gap-2 px-3">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-[#FF477E]/85">
+                    Administración
+                  </span>
+                  <span className="h-px flex-1 bg-white/10" />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => navigateTab('admin')}
+                  className={cn(
+                    'flex w-full items-center justify-between rounded-xl px-3 py-2 text-xs font-medium transition-all active:scale-95',
+                    activeTab === 'admin'
+                      ? 'bg-[#231D3A] text-[#F4F0FF] ring-1 ring-inset ring-[#FF477E]/60 shadow-[0_0_16px_rgba(255,71,126,0.2)]'
+                      : 'border border-[#FF477E]/20 bg-[#1A162B]/70 text-[#F4F0FF]/85 hover:border-[#FF477E]/45 hover:bg-[#231D3A]/80',
+                  )}
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Shield
+                      className={cn(
+                        'h-4 w-4',
+                        activeTab === 'admin' ? 'text-[#FF477E]' : 'text-[#00F5D4]',
+                      )}
+                    />
+                    {ADMIN_NAV_ITEM.label}
+                  </span>
+                  <span className="rounded-full bg-[#FF477E]/20 px-1.5 py-0.5 font-mono text-[9px] uppercase text-[#FF85AA]">
+                    ADMIN
+                  </span>
+                </button>
+              </div>
+            )}
           </nav>
 
           {/* Sidebar Account & Live WS Status Footer */}
@@ -518,7 +630,9 @@ export default function App() {
               <SettingsPage settings={socket.state?.settings ?? null} />
             )}
 
-            {activeTab === 'admin' && authUser.role === 'admin' && <AdminPage />}
+            {activeTab === 'admin' && authUser.role === 'admin' && (
+              <AdminPage currentUserId={authUser.id} />
+            )}
           </main>
         </div>
 
@@ -532,7 +646,7 @@ export default function App() {
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setActiveTab(item.id)}
+                  onClick={() => navigateTab(item.id)}
                   className={cn(
                     'flex flex-col items-center justify-center gap-1 py-2 text-[10px] font-medium transition-all active:scale-95',
                     isActive ? 'text-[#FF477E]' : 'text-[#8778B0]',

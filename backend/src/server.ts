@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +8,7 @@ import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
 import { WebSocket, WebSocketServer } from 'ws';
 import { z } from 'zod';
 import {
+  MINIGAME_TYPES,
   defaultMinigameDictionaryStore,
   type MinigameDictionaryStore,
   type MinigameType,
@@ -34,7 +36,13 @@ import {
   type ConsoleLog,
 } from './data/models.js';
 import { PresetStore, applyPresetConfigToState } from './data/presetStore.js';
-import { UserAuthStore, type PublicUserProfile } from './data/userAuthStore.js';
+import {
+  UserAuthStore,
+  hashPassword,
+  verifyPassword,
+  type PublicUserProfile,
+  type StoredUserRecord,
+} from './data/userAuthStore.js';
 import type { CasinoSessionSummary } from './data/casinoStatsStore.js';
 import type { SotanoBalancesMap } from './data/sotanoBalanceStore.js';
 import {
@@ -46,6 +54,11 @@ import {
   MongoPersistenceService,
   getDatabaseStatus,
 } from './db/index.js';
+import {
+  createAuthMiddlewares,
+  extractBearerToken,
+  type AuthenticatedUser,
+} from './middleware/authMiddleware.js';
 import { EngineManager } from './network/engineManager.js';
 import type { CaptchaAlert } from './network/missionManager.js';
 
@@ -94,6 +107,15 @@ const AuthLoginPayloadSchema = z.object({
   password: z.string().min(1),
 });
 
+const AuthChangePasswordSchema = z.object({
+  currentPassword: z.string().min(1),
+  newPassword: z.string().min(6).max(128),
+});
+
+const AdminUpdateRoleSchema = z.object({
+  role: z.enum(['admin', 'user']),
+});
+
 const PresetSharePayloadSchema = z
   .object({
     name: z.string().trim().min(1).max(80).optional(),
@@ -124,6 +146,38 @@ const MinigameCategoryUpsertSchema = z.object({
   previousQuestion: z.string().trim().optional(),
 });
 
+const MinigameCategoryBulkSchema = z.object({
+  entries: z.union([
+    z.array(
+      z.object({
+        question: z.string().trim().min(1),
+        answer: z.string().trim().min(1),
+      }),
+    ),
+    z.record(z.string().min(1), z.string().min(1)),
+  ]),
+});
+
+const MinigameBulkImportSchema = z.union([
+  z.object({
+    entries: z
+      .array(
+        z.object({
+          category: z.enum(['trivia', 'emoji', 'pelicula', 'anime']),
+          question: z.string().trim().min(1),
+          answer: z.string().trim().min(1),
+        }),
+      )
+      .min(1),
+  }),
+  z.object({
+    trivia: z.record(z.string(), z.string()).optional(),
+    emoji: z.record(z.string(), z.string()).optional(),
+    pelicula: z.record(z.string(), z.string()).optional(),
+    anime: z.record(z.string(), z.string()).optional(),
+  }),
+]);
+
 const MinigameCategoryDeleteSchema = z.object({
   question: z.string().trim().min(1),
 });
@@ -146,12 +200,9 @@ export interface PublicAccountView extends AccountProfile {
   hasToken: boolean;
 }
 
-function broadcastJson(wss: WebSocketServer, payload: unknown): void {
-  const serialized = JSON.stringify(payload);
-  for (const client of wss.clients) {
-    if (client.readyState === WebSocket.OPEN) {
-      client.send(serialized);
-    }
+function sendSocketJson(client: WebSocket, payload: unknown): void {
+  if (client.readyState === WebSocket.OPEN) {
+    client.send(JSON.stringify(payload));
   }
 }
 
@@ -167,14 +218,18 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
       filePath: path.join(dataDir, 'users.json'),
       secretStore: repository.getSecretStore(),
     });
-  await userAuthStore.init();
+  if (!deps.userAuthStore) {
+    await userAuthStore.init();
+  }
 
   const presetStore =
     deps.presetStore ??
     new PresetStore({
       filePath: path.join(dataDir, 'presets.json'),
     });
-  await presetStore.init();
+  if (!deps.presetStore) {
+    await presetStore.init();
+  }
 
   const mongoPersistence = deps.mongoPersistence ?? new MongoPersistenceService();
   const detachMongoScheduleListener = mongoPersistence.attachScheduleListener(scheduleStateStore);
@@ -192,56 +247,239 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
     });
 
   let activeUserId: string | null = null;
+  let switchingUserProfile = false;
+  const wsClients = new Map<WebSocket, AuthenticatedUser>();
 
-  function extractBearerToken(request: FastifyRequest): string | null {
-    const authHeader = request.headers.authorization;
-    if (!authHeader || typeof authHeader !== 'string') return null;
-    const match = authHeader.match(/^Bearer\s+(.+)$/i);
-    return match?.[1]?.trim() || null;
+  function getOwnedAccountIdsForUser(userId: string): Set<string> {
+    const rec = userAuthStore.getUserRecordById(userId);
+    const ids = new Set<string>();
+    if (rec) {
+      for (const acc of rec.state.accounts) {
+        ids.add(acc.id);
+      }
+    }
+    if (activeUserId === userId) {
+      for (const acc of repository.currentState.accounts) {
+        ids.add(acc.id);
+      }
+    }
+    return ids;
+  }
+
+  async function findAccountOwnerId(accountId: string): Promise<string | null> {
+    for (const rec of userAuthStore.getAllUserRecords()) {
+      if (rec.state.accounts.some((a) => a.id === accountId)) {
+        return rec.id;
+      }
+    }
+    if (mongoPersistence.isActive()) {
+      return mongoPersistence.findAccountOwnerUserId(accountId);
+    }
+    return null;
+  }
+
+  /**
+   * Enforces strict tenant isolation for account-scoped routes:
+   * - If `accountId` belongs to another user (and requester is not the owner), returns HTTP 403.
+   * - If `mustExist` is true and the account is not found in the requester's profile, returns HTTP 404.
+   */
+  async function assertAccountAccess(
+    request: FastifyRequest,
+    reply: import('fastify').FastifyReply,
+    accountId: string,
+    options: { mustExist?: boolean } = {},
+  ): Promise<boolean> {
+    const reqUser = request.user;
+    if (!reqUser) {
+      await reply.code(401).send({ error: 'Autenticación requerida.' });
+      return false;
+    }
+
+    const ownerId = await findAccountOwnerId(accountId);
+    if (ownerId && ownerId !== reqUser.id) {
+      await reply.code(403).send({
+        error: `Acceso denegado: la cuenta "${accountId}" pertenece a otro usuario.`,
+      });
+      return false;
+    }
+
+    if (options.mustExist) {
+      const owned = repository.currentState.accounts.some((a) => a.id === accountId);
+      if (!owned) {
+        await reply.code(404).send({
+          error: `Cuenta "${accountId}" no encontrada en tu perfil.`,
+        });
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  function filterLogsForUser(user: AuthenticatedUser, allLogs: ConsoleLog[]): ConsoleLog[] {
+    if (user.role === 'admin') return allLogs;
+    const owned = getOwnedAccountIdsForUser(user.id);
+    return allLogs.filter((entry) => {
+      const metaUserId =
+        typeof entry.metadata?.userId === 'string' ? entry.metadata.userId : undefined;
+      if (metaUserId && metaUserId !== user.id) return false;
+      if (entry.accountId) return owned.has(entry.accountId);
+      return true;
+    });
+  }
+
+  function filterScheduleForUser(
+    user: AuthenticatedUser,
+    snapshot: NextRunTimestampByAccountAndCommand,
+  ): NextRunTimestampByAccountAndCommand {
+    const owned = getOwnedAccountIdsForUser(user.id);
+    const filtered: NextRunTimestampByAccountAndCommand = {};
+    for (const [accId, cmds] of Object.entries(snapshot)) {
+      if (owned.has(accId)) {
+        filtered[accId] = cmds;
+      }
+    }
+    return filtered;
+  }
+
+  function filterBalancesForUser(
+    user: AuthenticatedUser,
+    balances: SotanoBalancesMap,
+  ): SotanoBalancesMap {
+    const owned = getOwnedAccountIdsForUser(user.id);
+    const filtered: SotanoBalancesMap = {};
+    for (const [accId, bal] of Object.entries(balances)) {
+      if (owned.has(accId)) {
+        filtered[accId] = bal;
+      }
+    }
+    return filtered;
+  }
+
+  function filterIncidentsForUser(
+    user: AuthenticatedUser,
+    allIncidents: DiagnosticIncident[],
+  ): DiagnosticIncident[] {
+    if (user.role === 'admin') return allIncidents;
+    const owned = getOwnedAccountIdsForUser(user.id);
+    return allIncidents.filter((inc) => !inc.accountId || owned.has(inc.accountId));
+  }
+
+  function filterPendingQuestionsForUser(
+    user: AuthenticatedUser,
+    questions: UnknownMinigameQuestionEvent[],
+  ): UnknownMinigameQuestionEvent[] {
+    if (user.role === 'admin') return questions;
+    const owned = getOwnedAccountIdsForUser(user.id);
+    return questions.filter((q) => owned.has(q.accountId));
+  }
+
+  /**
+   * Verifies JWT and resolves the user directly from MongoDB Atlas when active
+   * (never relying exclusively on an in-memory Map that could be empty after restart).
+   */
+  async function verifyAuthenticatedUser(token: string): Promise<PublicUserProfile | null> {
+    const payload = await userAuthStore.verifyTokenPayload(token);
+    if (!payload) return null;
+
+    if (mongoPersistence.isActive()) {
+      const dbUser = await mongoPersistence.findUserById(
+        payload.sub,
+        commandRegistry.createDefaultCommands(),
+        userAuthStore,
+        repository.getSecretStore(),
+      );
+      if (!dbUser) return null;
+      const cached = userAuthStore.upsertUserRecord(dbUser);
+      return userAuthStore.toPublicUser(cached);
+    }
+
+    return userAuthStore.getUserById(payload.sub);
   }
 
   async function activateUserProfile(user: PublicUserProfile): Promise<void> {
     if (activeUserId === user.id) return;
-    const storedState = userAuthStore.getUserState(user.id);
-    if (storedState) {
-      await repository.saveState(storedState);
-      await repository.mergeDefaultCommands(commandRegistry.createDefaultCommands());
-      await userAuthStore.syncUserTokensToActiveStore(
-        user.id,
-        storedState.accounts.map((a) => a.id),
-      );
-      await engineManager.syncWithState({ forceAll: true });
-    }
+    // Update activeUserId BEFORE mutating repository or syncing engines so statusChange events
+    // can NEVER overwrite the previous user's stored state with the incoming user's state.
     activeUserId = user.id;
-  }
-
-  async function persistActiveUserState(userId: string | null = activeUserId): Promise<void> {
-    if (!userId) return;
-    const current = repository.currentState;
+    switchingUserProfile = true;
     try {
-      await userAuthStore.saveUserState(userId, current);
-      await userAuthStore.captureActiveTokensForUser(
-        userId,
-        current.accounts.map((a) => a.id),
-      );
-      if (mongoPersistence.isActive()) {
-        const fullRecord = userAuthStore.getUserRecordById(userId);
-        if (fullRecord) {
-          await mongoPersistence.persistUserAndAccounts(
-            fullRecord,
-            repository.getSecretStore(),
-            scheduleStateStore,
-            (uid, accId) => userAuthStore.getUserAccountToken(uid, accId),
-          );
+      let storedState = userAuthStore.getUserState(user.id);
+      if (!storedState && mongoPersistence.isActive()) {
+        const dbUser = await mongoPersistence.findUserById(
+          user.id,
+          commandRegistry.createDefaultCommands(),
+          userAuthStore,
+          repository.getSecretStore(),
+        );
+        if (dbUser) {
+          userAuthStore.upsertUserRecord(dbUser);
+          storedState = dbUser.state;
         }
       }
-    } catch {
-      // Ignore if user record was not initialized
+      if (storedState) {
+        await repository.saveState(storedState);
+        await repository.mergeDefaultCommands(commandRegistry.createDefaultCommands());
+        await userAuthStore.syncUserTokensToActiveStore(
+          user.id,
+          storedState.accounts.map((a) => a.id),
+        );
+        await engineManager.syncWithState({ forceAll: true });
+      }
+    } finally {
+      switchingUserProfile = false;
+    }
+  }
+
+  const { requireAuth, requireAdmin } = createAuthMiddlewares({
+    verifyUserFromToken: verifyAuthenticatedUser,
+    onAuthenticated: activateUserProfile,
+  });
+
+  async function persistActiveUserState(userId: string | null = activeUserId): Promise<void> {
+    const effectiveUserId = userId ?? activeUserId ?? userAuthStore.getAllUserRecords()[0]?.id ?? null;
+    if (!effectiveUserId) return;
+    const current = repository.currentState;
+    const existingRecord = userAuthStore.getUserRecordById(effectiveUserId);
+    if (!existingRecord) return;
+
+    await userAuthStore.saveUserState(effectiveUserId, current);
+    await userAuthStore.captureActiveTokensForUser(
+      effectiveUserId,
+      current.accounts.map((a) => a.id),
+    );
+    if (mongoPersistence.isActive()) {
+      const fullRecord = userAuthStore.getUserRecordById(effectiveUserId);
+      if (fullRecord) {
+        await mongoPersistence.persistUserAndAccounts(
+          fullRecord,
+          repository.getSecretStore(),
+          scheduleStateStore,
+          (uid, accId) => userAuthStore.getUserAccountToken(uid, accId),
+        );
+      }
     }
   }
 
   const app = Fastify({
     logger: false,
+  });
+
+  app.setErrorHandler((error, _request, reply) => {
+    const mapped = MongoPersistenceService.mapErrorToHttp(error);
+    if (mapped) {
+      return reply.code(mapped.statusCode).send({
+        error: mapped.error,
+        details: mapped.details,
+      });
+    }
+    const statusCode =
+      typeof (error as { statusCode?: unknown }).statusCode === 'number'
+        ? (error as { statusCode: number }).statusCode
+        : 500;
+    return reply.code(statusCode).send({
+      error: error instanceof Error ? error.message : 'Error interno del servidor',
+    });
   });
 
   await app.register(cors, {
@@ -276,8 +514,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
       return;
     }
 
-    void userAuthStore
-      .verifyToken(token)
+    void verifyAuthenticatedUser(token)
       .then(async (user) => {
         if (!user) {
           socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
@@ -286,6 +523,15 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
         }
         await activateUserProfile(user);
         wss.handleUpgrade(req, socket, head, (ws) => {
+          wsClients.set(ws, {
+            id: user.id,
+            username: user.username,
+            role: user.role,
+            email: user.email,
+          });
+          ws.on('close', () => {
+            wsClients.delete(ws);
+          });
           wss.emit('connection', ws, req);
         });
       })
@@ -297,40 +543,64 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
 
   app.server.on('upgrade', handleUpgrade);
 
-  async function buildStateEnvelope() {
-    const state = repository.currentState;
-    const tokenStatusByAccountId = await repository.getTokenStatusMap();
+  async function buildStateEnvelope(targetUserId?: string) {
+    const resolvedUserId = targetUserId ?? activeUserId ?? undefined;
+    const state =
+      resolvedUserId && resolvedUserId !== activeUserId
+        ? (userAuthStore.getUserState(resolvedUserId) ?? repository.currentState)
+        : repository.currentState;
+    const ownedIds = new Set(state.accounts.map((acc) => acc.id));
+    const allTokenStatuses = await repository.getTokenStatusMap();
+    const tokenStatusByAccountId: Record<string, boolean> = {};
     const mineCountByAccountId: Record<string, number> = {};
     const accounts: PublicAccountView[] = state.accounts.map((acc) => {
+      const hasTok = allTokenStatuses[acc.id] ?? false;
+      tokenStatusByAccountId[acc.id] = hasTok;
       mineCountByAccountId[acc.id] = engineManager.autoRepairManager.getMineCount(acc.id);
       return {
         ...acc,
-        hasToken: tokenStatusByAccountId[acc.id] ?? false,
+        hasToken: hasTok,
       };
     });
+
+    const engineStatuses = engineManager
+      .getAccountStatuses()
+      .filter((st) => ownedIds.has(st.accountId));
+    const allBalances = engineManager.sotanoBalanceStore.getAll();
+    const sotanoBalances: SotanoBalancesMap = {};
+    for (const [accId, bal] of Object.entries(allBalances)) {
+      if (ownedIds.has(accId)) {
+        sotanoBalances[accId] = bal;
+      }
+    }
+
     return {
       state,
       accounts,
       tokenStatusByAccountId,
       mineCountByAccountId,
       serviceRunning: engineManager.isRunning(),
-      engineStatuses: engineManager.getAccountStatuses(),
+      engineStatuses,
       casinoStats: engineManager.casinoStatsStore.getSummary(),
-      sotanoBalances: engineManager.sotanoBalanceStore.getAll(),
+      sotanoBalances,
     };
   }
 
-  async function broadcastStateUpdate(): Promise<void> {
-    await persistActiveUserState();
-    const envelope = await buildStateEnvelope();
-    broadcastJson(wss, {
-      type: 'state:update',
-      ...envelope,
-    });
+  async function broadcastStateUpdate(targetUserId: string | null = activeUserId): Promise<void> {
+    const effectiveUserId = targetUserId ?? activeUserId;
+    await persistActiveUserState(effectiveUserId);
+    const envelope = await buildStateEnvelope(effectiveUserId ?? undefined);
+    for (const [client, wsUser] of wsClients.entries()) {
+      if (effectiveUserId && wsUser.id !== effectiveUserId) continue;
+      sendSocketJson(client, {
+        type: 'state:update',
+        ...envelope,
+      });
+    }
   }
 
   // Strictly protect all /api/* routes (except login, register, health, auth/me, logout)
-  // and enforce role === "admin" for all /api/admin/* endpoints.
+  // via `requireAuth` and enforce `requireAdmin` (HTTP 403) for all /api/admin/* endpoints.
   app.addHook('preHandler', async (request, reply) => {
     if (!request.url.startsWith('/api/')) return;
     if (
@@ -343,95 +613,159 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
       return;
     }
 
-    const token = extractBearerToken(request);
-    if (!token) {
-      return reply.code(401).send({
-        error: 'Autenticación requerida. Inicia sesión con JWT para continuar.',
-      });
-    }
-
-    const verified = await userAuthStore.verifyToken(token);
-    if (!verified) {
-      return reply.code(401).send({
-        error: 'Token de sesión inválido o expirado.',
-      });
-    }
-
-    await activateUserProfile(verified);
+    await requireAuth(request, reply);
+    if (reply.sent) return;
 
     if (request.url.startsWith('/api/admin/') || request.url === '/api/admin') {
-      if (verified.role !== 'admin') {
-        return reply.code(403).send({
-          error: 'Acceso denegado: se requiere rol de administrador.',
-        });
-      }
+      await requireAdmin(request, reply);
     }
   });
 
   wss.on('connection', (socket) => {
-    void buildStateEnvelope().then((envelope) => {
+    const wsUser = wsClients.get(socket);
+    if (!wsUser) {
+      socket.close(1008, 'Unauthorized');
+      return;
+    }
+    void buildStateEnvelope(wsUser.id).then((envelope) => {
       if (socket.readyState !== WebSocket.OPEN) return;
-      socket.send(
-        JSON.stringify({
-          type: 'init',
-          ...envelope,
-          logs: liveLogStore.getLogs(),
-          schedule: scheduleStateStore.getSnapshot(),
-          nextRunTimestamps: scheduleStateStore.getSnapshot(),
-          diagnostics: {
-            incidents: diagnosticEngine.getIncidents(),
-            terminal3: diagnosticEngine.generateTerminal3Report(),
-          },
-          pendingMinigameQuestions: engineManager.minigameResponder.getPendingUnknownQuestions(),
-        }),
-      );
+      const scopedSchedule = filterScheduleForUser(wsUser, scheduleStateStore.getSnapshot());
+      const scopedIncidents = filterIncidentsForUser(wsUser, diagnosticEngine.getIncidents());
+      sendSocketJson(socket, {
+        type: 'init',
+        ...envelope,
+        logs: filterLogsForUser(wsUser, liveLogStore.getLogs()),
+        schedule: scopedSchedule,
+        nextRunTimestamps: scopedSchedule,
+        diagnostics: {
+          incidents: scopedIncidents,
+          terminal3:
+            wsUser.role === 'admin'
+              ? diagnosticEngine.generateTerminal3Report()
+              : `[TERMINAL 3 | SOTANO] unique=${scopedIncidents.length}\n${
+                  scopedIncidents.length === 0
+                    ? 'STATUS: CLEAN'
+                    : scopedIncidents.map((i, idx) => `${idx + 1}. [${i.kind} x${i.count}] ${i.source} :: ${i.title}`).join('\n')
+                }`,
+        },
+        pendingMinigameQuestions: filterPendingQuestionsForUser(
+          wsUser,
+          engineManager.minigameResponder.getPendingUnknownQuestions(),
+        ),
+      });
     });
   });
 
   const onLog = (entry: ConsoleLog) => {
-    broadcastJson(wss, { type: 'log', entry });
+    const metaUserId =
+      typeof entry.metadata?.userId === 'string' ? entry.metadata.userId : undefined;
+    for (const [client, wsUser] of wsClients.entries()) {
+      if (wsUser.role === 'admin') {
+        sendSocketJson(client, { type: 'log', entry });
+        continue;
+      }
+      if (metaUserId && metaUserId !== wsUser.id) continue;
+      if (entry.accountId) {
+        const owned = getOwnedAccountIdsForUser(wsUser.id);
+        if (!owned.has(entry.accountId)) continue;
+      }
+      sendSocketJson(client, { type: 'log', entry });
+    }
   };
   const onLogsClear = () => {
-    broadcastJson(wss, { type: 'logs:clear' });
+    for (const [client, wsUser] of wsClients.entries()) {
+      if (!activeUserId || wsUser.id === activeUserId || wsUser.role === 'admin') {
+        sendSocketJson(client, { type: 'logs:clear' });
+      }
+    }
   };
   const onScheduleChange = (schedule: NextRunTimestampByAccountAndCommand) => {
-    broadcastJson(wss, {
-      type: 'schedule:update',
-      schedule,
-      nextRunTimestamps: schedule,
-    });
+    for (const [client, wsUser] of wsClients.entries()) {
+      const scoped = filterScheduleForUser(wsUser, schedule);
+      sendSocketJson(client, {
+        type: 'schedule:update',
+        schedule: scoped,
+        nextRunTimestamps: scoped,
+      });
+    }
   };
   const onCaptchaAlert = (alert: CaptchaAlert) => {
-    broadcastJson(wss, { type: 'captcha:alert', alert });
-    void broadcastStateUpdate();
+    for (const [client, wsUser] of wsClients.entries()) {
+      if (wsUser.role === 'admin' || getOwnedAccountIdsForUser(wsUser.id).has(alert.accountId)) {
+        sendSocketJson(client, { type: 'captcha:alert', alert });
+      }
+    }
+    void broadcastStateUpdate().catch((err) => {
+      console.error('[farmea-db] Error persistiendo estado tras alerta captcha:', err);
+      diagnosticEngine.recordError(
+        'mongodb',
+        'Error persistiendo alerta captcha',
+        err instanceof Error ? err.message : String(err),
+      );
+    });
   };
   const onEngineStatusChange = () => {
-    void broadcastStateUpdate();
+    if (switchingUserProfile) return;
+    void broadcastStateUpdate().catch((err) => {
+      console.error('[farmea-db] Error persistiendo estado tras cambio de motor:', err);
+      diagnosticEngine.recordError(
+        'mongodb',
+        'Error persistiendo cambio de estado del motor',
+        err instanceof Error ? err.message : String(err),
+      );
+    });
   };
   const onDiagnosticChange = (incidents: DiagnosticIncident[]) => {
-    broadcastJson(wss, {
-      type: 'diagnostic:update',
-      incidents,
-      terminal3: diagnosticEngine.generateTerminal3Report(),
-    });
+    for (const [client, wsUser] of wsClients.entries()) {
+      const scopedIncidents = filterIncidentsForUser(wsUser, incidents);
+      sendSocketJson(client, {
+        type: 'diagnostic:update',
+        incidents: scopedIncidents,
+        terminal3:
+          wsUser.role === 'admin'
+            ? diagnosticEngine.generateTerminal3Report()
+            : `[TERMINAL 3 | SOTANO] unique=${scopedIncidents.length}\n${
+                scopedIncidents.length === 0 ? 'STATUS: CLEAN' : scopedIncidents.map((i) => i.title).join('\n')
+              }`,
+      });
+    }
   };
   const onCasinoStatsChange = (casinoStats: CasinoSessionSummary) => {
-    broadcastJson(wss, {
-      type: 'casino:stats',
-      casinoStats,
-    });
+    for (const [client, wsUser] of wsClients.entries()) {
+      if (wsUser.role === 'admin') {
+        sendSocketJson(client, { type: 'casino:stats', casinoStats });
+        continue;
+      }
+      const owned = getOwnedAccountIdsForUser(wsUser.id);
+      const filteredByAccount: CasinoSessionSummary['byAccount'] = {};
+      for (const [accId, stats] of Object.entries(casinoStats.byAccount)) {
+        if (owned.has(accId)) {
+          filteredByAccount[accId] = stats;
+        }
+      }
+      sendSocketJson(client, {
+        type: 'casino:stats',
+        casinoStats: { ...casinoStats, byAccount: filteredByAccount },
+      });
+    }
   };
   const onSotanoBalanceChange = (sotanoBalances: SotanoBalancesMap) => {
-    broadcastJson(wss, {
-      type: 'sotano:balance',
-      sotanoBalances,
-    });
+    for (const [client, wsUser] of wsClients.entries()) {
+      sendSocketJson(client, {
+        type: 'sotano:balance',
+        sotanoBalances: filterBalancesForUser(wsUser, sotanoBalances),
+      });
+    }
   };
   const onUnknownMinigameQuestion = (question: UnknownMinigameQuestionEvent) => {
-    broadcastJson(wss, {
-      type: 'minigame:unknown_question',
-      question,
-    });
+    for (const [client, wsUser] of wsClients.entries()) {
+      if (wsUser.role === 'admin' || getOwnedAccountIdsForUser(wsUser.id).has(question.accountId)) {
+        sendSocketJson(client, {
+          type: 'minigame:unknown_question',
+          question,
+        });
+      }
+    }
   };
 
   liveLogStore.on('log', onLog);
@@ -487,27 +821,30 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
   app.get('/api/health', async () => buildHealthPayload());
 
   app.get('/api/auth/me', async (request) => {
+    const hasUsers = mongoPersistence.isActive()
+      ? (await mongoPersistence.countUsers()) > 0
+      : userAuthStore.hasUsers();
     const token = extractBearerToken(request);
     if (!token) {
       return {
         authenticated: false,
         user: null,
-        hasUsers: userAuthStore.hasUsers(),
+        hasUsers,
       };
     }
-    const verified = await userAuthStore.verifyToken(token);
+    const verified = await verifyAuthenticatedUser(token);
     if (!verified) {
       return {
         authenticated: false,
         user: null,
-        hasUsers: userAuthStore.hasUsers(),
+        hasUsers,
       };
     }
     await activateUserProfile(verified);
     return {
       authenticated: true,
       user: verified,
-      hasUsers: userAuthStore.hasUsers(),
+      hasUsers: true,
     };
   });
 
@@ -521,10 +858,13 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
     }
 
     try {
-      const isFirstUser = !userAuthStore.hasUsers();
+      const existingCount = mongoPersistence.isActive()
+        ? await mongoPersistence.countUsers()
+        : userAuthStore.userCount;
+      const isFirstUser = existingCount === 0;
       let seedState = createDefaultAppState();
       if (isFirstUser) {
-        // Migrate existing local configuration & accounts seamlessly into the first user profile
+        // Migrate existing configuration & accounts seamlessly into the first user profile
         seedState = repository.currentState;
       } else {
         seedState = {
@@ -533,12 +873,46 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
         };
       }
 
-      const { user, token, state } = await userAuthStore.register({
-        username: parsed.data.username,
-        password: parsed.data.password,
-        email: parsed.data.email || undefined,
-        initialState: seedState,
-      });
+      let user: PublicUserProfile;
+      let token: string;
+      let state = seedState;
+
+      if (mongoPersistence.isActive()) {
+        const cleanUsername = parsed.data.username.trim();
+        const cleanEmail = parsed.data.email?.trim().toLowerCase() || undefined;
+        const id = `usr-${crypto.randomBytes(6).toString('hex')}`;
+        const nowIso = new Date().toISOString();
+        const role = userAuthStore.resolveRoleForNewUser(cleanUsername, existingCount);
+        const passwordHash = hashPassword(parsed.data.password);
+
+        const newRecord: StoredUserRecord = {
+          id,
+          username: cleanUsername,
+          email: cleanEmail,
+          role,
+          passwordHash,
+          createdAt: nowIso,
+          lastActivityAt: nowIso,
+          state: seedState,
+        };
+
+        // Persist directly in MongoDB Atlas first via UserModel.create() (enforces unique username/email & schema validation)
+        await mongoPersistence.createUser(newRecord);
+        const cached = userAuthStore.upsertUserRecord(newRecord);
+        user = userAuthStore.toPublicUser(cached);
+        token = await userAuthStore.signTokenForUser(user);
+        state = cached.state;
+      } else {
+        const registered = await userAuthStore.register({
+          username: parsed.data.username,
+          password: parsed.data.password,
+          email: parsed.data.email || undefined,
+          initialState: seedState,
+        });
+        user = registered.user;
+        token = registered.token;
+        state = registered.state;
+      }
 
       if (isFirstUser) {
         await userAuthStore.captureActiveTokensForUser(
@@ -567,6 +941,13 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
         ...envelope,
       });
     } catch (err) {
+      const mapped = MongoPersistenceService.mapErrorToHttp(err);
+      if (mapped) {
+        return reply.code(mapped.statusCode).send({
+          error: mapped.error,
+          details: mapped.details,
+        });
+      }
       return reply.code(409).send({
         error: err instanceof Error ? err.message : 'Error registrando usuario',
       });
@@ -583,10 +964,39 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
     }
 
     try {
-      const { user, token, state } = await userAuthStore.login({
-        username: parsed.data.username,
-        password: parsed.data.password,
-      });
+      let user: PublicUserProfile;
+      let token: string;
+      let state = repository.currentState;
+
+      if (mongoPersistence.isActive()) {
+        // Query MongoDB Atlas directly so login NEVER relies on an ephemeral in-memory Map
+        const found = await mongoPersistence.findUserForAuth(
+          parsed.data.username,
+          commandRegistry.createDefaultCommands(),
+          userAuthStore,
+          repository.getSecretStore(),
+        );
+        if (!found || !verifyPassword(parsed.data.password, found.passwordHash)) {
+          return reply.code(401).send({ error: 'Usuario o contraseña incorrectos' });
+        }
+        if (userAuthStore.isConfiguredAdmin(found.username)) {
+          found.role = 'admin';
+        }
+        found.lastActivityAt = new Date().toISOString();
+        const cached = userAuthStore.upsertUserRecord(found);
+        user = userAuthStore.toPublicUser(cached);
+        token = await userAuthStore.signTokenForUser(user);
+        state = cached.state;
+        await mongoPersistence.persistUserLoginActivity(user.id, found.lastActivityAt);
+      } else {
+        const loggedIn = await userAuthStore.login({
+          username: parsed.data.username,
+          password: parsed.data.password,
+        });
+        user = loggedIn.user;
+        token = loggedIn.token;
+        state = loggedIn.state;
+      }
 
       activeUserId = user.id;
       await repository.saveState(state);
@@ -595,7 +1005,6 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
         user.id,
         state.accounts.map((a) => a.id),
       );
-      await mongoPersistence.persistUserLoginActivity(user.id);
       await engineManager.syncWithState({ forceAll: true });
 
       liveLogStore.append({
@@ -605,13 +1014,17 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
       });
 
       const scheduleSnapshot = scheduleStateStore.getSnapshot();
-      broadcastJson(wss, {
-        type: 'schedule:update',
-        schedule: scheduleSnapshot,
-        nextRunTimestamps: scheduleSnapshot,
-      });
-      await broadcastStateUpdate();
-      const envelope = await buildStateEnvelope();
+      for (const [client, wsUser] of wsClients.entries()) {
+        if (wsUser.id !== user.id) continue;
+        const scoped = filterScheduleForUser(wsUser, scheduleSnapshot);
+        sendSocketJson(client, {
+          type: 'schedule:update',
+          schedule: scoped,
+          nextRunTimestamps: scoped,
+        });
+      }
+      await broadcastStateUpdate(user.id);
+      const envelope = await buildStateEnvelope(user.id);
       return {
         ok: true,
         token,
@@ -624,6 +1037,74 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
       });
     }
   });
+
+  const handleChangePassword = async (
+    request: FastifyRequest,
+    reply: import('fastify').FastifyReply,
+  ) => {
+    const parsed = AuthChangePasswordSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: 'Datos de cambio de contraseña inválidos',
+        details: parsed.error.message,
+      });
+    }
+
+    const token = extractBearerToken(request);
+    const verified = token ? await verifyAuthenticatedUser(token) : null;
+    const targetUserId = verified?.id ?? activeUserId;
+    if (!targetUserId) {
+      return reply.code(401).send({ error: 'Sesión no autenticada' });
+    }
+
+    try {
+      if (mongoPersistence.isActive()) {
+        const dbUser = await mongoPersistence.findUserById(
+          targetUserId,
+          commandRegistry.createDefaultCommands(),
+          userAuthStore,
+          repository.getSecretStore(),
+        );
+        if (!dbUser) {
+          return reply.code(404).send({ error: 'Usuario no encontrado en MongoDB' });
+        }
+        if (!verifyPassword(parsed.data.currentPassword, dbUser.passwordHash)) {
+          return reply.code(400).send({ error: 'La contraseña actual es incorrecta' });
+        }
+        const newHash = hashPassword(parsed.data.newPassword);
+        await mongoPersistence.updateUserPassword(targetUserId, newHash);
+        userAuthStore.upsertUserRecord({
+          ...dbUser,
+          passwordHash: newHash,
+          lastActivityAt: new Date().toISOString(),
+        });
+      } else {
+        await userAuthStore.changePassword(
+          targetUserId,
+          parsed.data.currentPassword,
+          parsed.data.newPassword,
+        );
+      }
+
+      liveLogStore.append({
+        level: 'success',
+        source: 'auth',
+        message: 'Contraseña actualizada y guardada con hash bcrypt.',
+      });
+      return { ok: true };
+    } catch (err) {
+      const mapped = MongoPersistenceService.mapErrorToHttp(err);
+      if (mapped) {
+        return reply.code(mapped.statusCode).send({ error: mapped.error, details: mapped.details });
+      }
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : 'Error actualizando contraseña',
+      });
+    }
+  };
+
+  app.put('/api/auth/password', handleChangePassword);
+  app.patch('/api/auth/password', handleChangePassword);
 
   app.post('/api/auth/logout', async () => {
     activeUserId = null;
@@ -646,8 +1127,42 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
       await broadcastStateUpdate();
       return buildStateEnvelope();
     } catch (err) {
+      const mapped = MongoPersistenceService.mapErrorToHttp(err);
+      if (mapped) {
+        return reply.code(mapped.statusCode).send({ error: mapped.error, details: mapped.details });
+      }
       return reply.code(400).send({
         error: 'Invalid AppState payload',
+        details: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.patch('/api/state', async (request, reply) => {
+    try {
+      const patch =
+        typeof request.body === 'object' && request.body !== null
+          ? (request.body as Record<string, unknown>)
+          : {};
+      await repository.saveState({
+        ...repository.currentState,
+        ...patch,
+      });
+      await engineManager.syncWithState();
+      liveLogStore.append({
+        level: 'info',
+        source: 'repository',
+        message: 'Configuración global actualizada (PATCH).',
+      });
+      await broadcastStateUpdate();
+      return buildStateEnvelope();
+    } catch (err) {
+      const mapped = MongoPersistenceService.mapErrorToHttp(err);
+      if (mapped) {
+        return reply.code(mapped.statusCode).send({ error: mapped.error, details: mapped.details });
+      }
+      return reply.code(400).send({
+        error: 'Invalid AppState patch payload',
         details: err instanceof Error ? err.message : String(err),
       });
     }
@@ -718,6 +1233,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
     }
 
     const { token, ...profile } = parsed.data;
+    if (!(await assertAccountAccess(request, reply, profile.id))) return;
     const existing = repository.currentState.accounts;
     if (existing.some((a) => a.id === profile.id)) {
       return reply.code(409).send({ error: `Account "${profile.id}" already exists` });
@@ -731,7 +1247,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
       await repository.setAccountToken(profile.id, token);
     }
     await engineManager.syncWithState();
-    await broadcastStateUpdate();
+    await broadcastStateUpdate(request.user?.id);
     return reply.code(201).send({
       account: {
         ...profile,
@@ -741,6 +1257,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
   });
 
   app.put<{ Params: { id: string } }>('/api/accounts/:id', async (request, reply) => {
+    if (!(await assertAccountAccess(request, reply, request.params.id))) return;
     const bodyObj =
       typeof request.body === 'object' && request.body !== null
         ? (request.body as Record<string, unknown>)
@@ -759,26 +1276,62 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
       await repository.setAccountToken(profile.id, token);
     }
     await engineManager.syncWithState();
-    await broadcastStateUpdate();
+    await broadcastStateUpdate(request.user?.id);
+    const persisted = repository.currentState.accounts.find((a) => a.id === profile.id) ?? profile;
     return {
       account: {
-        ...profile,
+        ...persisted,
         hasToken: await repository.hasAccountToken(profile.id),
       },
     };
   });
 
-  app.delete<{ Params: { id: string } }>('/api/accounts/:id', async (request) => {
-    await repository.deleteAccount(request.params.id);
-    if (activeUserId) {
-      await userAuthStore.deleteUserAccountToken(activeUserId, request.params.id);
+  app.patch<{ Params: { id: string } }>('/api/accounts/:id', async (request, reply) => {
+    if (!(await assertAccountAccess(request, reply, request.params.id, { mustExist: true }))) return;
+    const existing = repository.currentState.accounts.find((a) => a.id === request.params.id);
+    const bodyObj =
+      typeof request.body === 'object' && request.body !== null
+        ? (request.body as Record<string, unknown>)
+        : {};
+    const parsed = AccountUpsertBodySchema.safeParse({
+      ...(existing ?? {}),
+      ...bodyObj,
+      id: request.params.id,
+    });
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'Invalid account patch payload', details: parsed.error.message });
+    }
+
+    const { token, ...profile } = parsed.data;
+    await repository.upsertAccount(profile);
+    if (token) {
+      await repository.setAccountToken(profile.id, token);
     }
     await engineManager.syncWithState();
-    await broadcastStateUpdate();
+    await broadcastStateUpdate(request.user?.id);
+    const persisted = repository.currentState.accounts.find((a) => a.id === profile.id) ?? profile;
+    return {
+      account: {
+        ...persisted,
+        hasToken: await repository.hasAccountToken(profile.id),
+      },
+    };
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/accounts/:id', async (request, reply) => {
+    if (!(await assertAccountAccess(request, reply, request.params.id, { mustExist: true }))) return;
+    await repository.deleteAccount(request.params.id);
+    const ownerId = request.user?.id ?? activeUserId;
+    if (ownerId) {
+      await userAuthStore.deleteUserAccountToken(ownerId, request.params.id);
+    }
+    await engineManager.syncWithState();
+    await broadcastStateUpdate(ownerId);
     return { ok: true, id: request.params.id };
   });
 
   app.post<{ Params: { id: string } }>('/api/accounts/:id/token', async (request, reply) => {
+    if (!(await assertAccountAccess(request, reply, request.params.id))) return;
     const parsed = TokenPayloadSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.code(400).send({ error: 'Token must be a non-empty string' });
@@ -791,14 +1344,16 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
       accountId: request.params.id,
       message: 'Token cifrado guardado en el almacén seguro.',
     });
-    await broadcastStateUpdate();
+    await broadcastStateUpdate(request.user?.id);
     return { ok: true, accountId: request.params.id, hasToken: true };
   });
 
-  app.delete<{ Params: { id: string } }>('/api/accounts/:id/token', async (request) => {
+  app.delete<{ Params: { id: string } }>('/api/accounts/:id/token', async (request, reply) => {
+    if (!(await assertAccountAccess(request, reply, request.params.id))) return;
     const deleted = await repository.deleteAccountToken(request.params.id);
-    if (activeUserId) {
-      await userAuthStore.deleteUserAccountToken(activeUserId, request.params.id);
+    const ownerId = request.user?.id ?? activeUserId;
+    if (ownerId) {
+      await userAuthStore.deleteUserAccountToken(ownerId, request.params.id);
     }
     liveLogStore.append({
       level: 'warn',
@@ -806,16 +1361,17 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
       accountId: request.params.id,
       message: deleted ? 'Token eliminado del almacén seguro.' : 'No había token guardado.',
     });
-    await broadcastStateUpdate();
+    await broadcastStateUpdate(ownerId);
     return { ok: true, accountId: request.params.id, deleted, hasToken: false };
   });
 
   app.post<{ Params: { id: string } }>(
     '/api/accounts/:id/resume-captcha',
     async (request, reply) => {
+      if (!(await assertAccountAccess(request, reply, request.params.id, { mustExist: true }))) return;
       try {
         await engineManager.resumeAccountFromCaptcha(request.params.id);
-        await broadcastStateUpdate();
+        await broadcastStateUpdate(request.user?.id);
         return { ok: true, accountId: request.params.id, pausedByCaptcha: false };
       } catch (err) {
         return reply.code(404).send({
@@ -828,6 +1384,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
   app.put<{ Params: { id: string; commandId: string } }>(
     '/api/accounts/:id/overrides/:commandId',
     async (request, reply) => {
+      if (!(await assertAccountAccess(request, reply, request.params.id, { mustExist: true }))) return;
       const parsed = AccountCommandOverrideSchema.safeParse(request.body);
       if (!parsed.success) {
         return reply
@@ -843,7 +1400,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
           return state;
         });
         await engineManager.syncWithState();
-        await broadcastStateUpdate();
+        await broadcastStateUpdate(request.user?.id);
         const account = updated.accounts.find((a) => a.id === request.params.id);
         return { ok: true, commandOverrides: account?.commandOverrides ?? {} };
       } catch (err) {
@@ -855,6 +1412,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
   app.delete<{ Params: { id: string; commandId: string } }>(
     '/api/accounts/:id/overrides/:commandId',
     async (request, reply) => {
+      if (!(await assertAccountAccess(request, reply, request.params.id, { mustExist: true }))) return;
       try {
         const updated = await repository.updateState((state) => {
           const acc = state.accounts.find((a) => a.id === request.params.id);
@@ -863,7 +1421,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
           return state;
         });
         await engineManager.syncWithState();
-        await broadcastStateUpdate();
+        await broadcastStateUpdate(request.user?.id);
         const account = updated.accounts.find((a) => a.id === request.params.id);
         return { ok: true, commandOverrides: account?.commandOverrides ?? {} };
       } catch (err) {
@@ -916,6 +1474,35 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
     });
     if (!parsed.success) {
       return reply.code(400).send({ error: 'Invalid command payload', details: parsed.error.message });
+    }
+
+    const saved = await repository.updateState((state) => {
+      const idx = state.commands.findIndex((c) => c.id === request.params.id);
+      if (idx >= 0) {
+        state.commands[idx] = parsed.data;
+      } else {
+        state.commands.push(parsed.data);
+      }
+      return state;
+    });
+    await engineManager.syncWithState();
+    await broadcastStateUpdate();
+    return { command: parsed.data, commands: saved.commands };
+  });
+
+  app.patch<{ Params: { id: string } }>('/api/commands/:id', async (request, reply) => {
+    const existing = repository.currentState.commands.find((c) => c.id === request.params.id);
+    const bodyObj =
+      typeof request.body === 'object' && request.body !== null
+        ? (request.body as Record<string, unknown>)
+        : {};
+    const parsed = BotCommandSchema.safeParse({
+      ...(existing ?? {}),
+      ...bodyObj,
+      id: request.params.id,
+    });
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'Invalid command patch payload', details: parsed.error.message });
     }
 
     const saved = await repository.updateState((state) => {
@@ -1011,12 +1598,16 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
     });
 
     const scheduleSnapshot = scheduleStateStore.getSnapshot();
-    broadcastJson(wss, {
-      type: 'schedule:update',
-      schedule: scheduleSnapshot,
-      nextRunTimestamps: scheduleSnapshot,
-    });
-    await broadcastStateUpdate();
+    for (const [client, wsUser] of wsClients.entries()) {
+      if (request.user && wsUser.id !== request.user.id) continue;
+      const scoped = filterScheduleForUser(wsUser, scheduleSnapshot);
+      sendSocketJson(client, {
+        type: 'schedule:update',
+        schedule: scoped,
+        nextRunTimestamps: scoped,
+      });
+    }
+    await broadcastStateUpdate(request.user?.id);
 
     const envelope = await buildStateEnvelope();
     return {
@@ -1032,6 +1623,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
   app.post<{ Params: { id: string } }>(
     '/api/accounts/:id/custom-commands',
     async (request, reply) => {
+      if (!(await assertAccountAccess(request, reply, request.params.id, { mustExist: true }))) return;
       const parsed = BotCommandSchema.safeParse(request.body);
       if (!parsed.success) {
         return reply
@@ -1051,7 +1643,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
           return state;
         });
         await engineManager.syncWithState();
-        await broadcastStateUpdate();
+        await broadcastStateUpdate(request.user?.id);
         const account = saved.accounts.find((a) => a.id === request.params.id);
         return reply.code(201).send({ customCommands: account?.customCommands ?? [] });
       } catch (err) {
@@ -1063,6 +1655,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
   app.delete<{ Params: { id: string; commandId: string } }>(
     '/api/accounts/:id/custom-commands/:commandId',
     async (request, reply) => {
+      if (!(await assertAccountAccess(request, reply, request.params.id, { mustExist: true }))) return;
       try {
         const saved = await repository.updateState((state) => {
           const acc = state.accounts.find((a) => a.id === request.params.id);
@@ -1073,7 +1666,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
           return state;
         });
         await engineManager.syncWithState();
-        await broadcastStateUpdate();
+        await broadcastStateUpdate(request.user?.id);
         const account = saved.accounts.find((a) => a.id === request.params.id);
         return { ok: true, customCommands: account?.customCommands ?? [] };
       } catch (err) {
@@ -1090,6 +1683,27 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
         .send({ error: 'Invalid GlobalSettings', details: parsed.error.message });
     }
     const saved = await repository.updateState((state) => ({ ...state, settings: parsed.data }));
+    await engineManager.syncWithState();
+    await broadcastStateUpdate();
+    return { settings: saved.settings };
+  });
+
+  app.patch('/api/config/settings', async (request, reply) => {
+    const bodyObj =
+      typeof request.body === 'object' && request.body !== null
+        ? (request.body as Record<string, unknown>)
+        : {};
+    const parsed = GlobalSettingsSchema.safeParse({
+      ...repository.currentState.settings,
+      ...bodyObj,
+    });
+    if (!parsed.success) {
+      return reply
+        .code(400)
+        .send({ error: 'Invalid GlobalSettings patch', details: parsed.error.message });
+    }
+    const saved = await repository.updateState((state) => ({ ...state, settings: parsed.data }));
+    await engineManager.syncWithState();
     await broadcastStateUpdate();
     return { settings: saved.settings };
   });
@@ -1166,13 +1780,17 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
     return { sotanoEconomy: saved.sotanoEconomy };
   });
 
-  app.get('/api/sotano-economy/balances', async () => {
-    return { sotanoBalances: engineManager.sotanoBalanceStore.getAll() };
+  app.get('/api/sotano-economy/balances', async (request) => {
+    const balances = engineManager.sotanoBalanceStore.getAll();
+    return {
+      sotanoBalances: request.user ? filterBalancesForUser(request.user, balances) : balances,
+    };
   });
 
   app.post<{ Params: { id: string } }>(
     '/api/accounts/:id/sotano-bal',
     async (request, reply) => {
+      if (!(await assertAccountAccess(request, reply, request.params.id, { mustExist: true }))) return;
       try {
         const balance = await engineManager.triggerManualSotanoBal(request.params.id);
         return { ok: true, accountId: request.params.id, balance };
@@ -1187,6 +1805,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
   app.post<{ Params: { accountId: string; commandId: string } }>(
     '/api/accounts/:accountId/commands/:commandId/run-now',
     async (request, reply) => {
+      if (!(await assertAccountAccess(request, reply, request.params.accountId, { mustExist: true }))) return;
       const parsedBody = RunNowPayloadSchema.safeParse(request.body ?? {});
       if (!parsedBody.success) {
         return reply.code(400).send({
@@ -1218,8 +1837,9 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
 
   // --- Logs, Schedule, Diagnostics / Terminal 3 & Backup ---
 
-  app.get('/api/logs', async () => {
-    return { logs: liveLogStore.getLogs() };
+  app.get('/api/logs', async (request) => {
+    const allLogs = liveLogStore.getLogs();
+    return { logs: request.user ? filterLogsForUser(request.user, allLogs) : allLogs };
   });
 
   app.delete('/api/logs', async () => {
@@ -1227,13 +1847,20 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
     return { ok: true };
   });
 
-  app.get('/api/schedule', async () => {
-    return { nextRunTimestampByAccountAndCommand: scheduleStateStore.getSnapshot() };
+  app.get('/api/schedule', async (request) => {
+    const snap = scheduleStateStore.getSnapshot();
+    return {
+      nextRunTimestampByAccountAndCommand: request.user
+        ? filterScheduleForUser(request.user, snap)
+        : snap,
+    };
   });
 
-  app.get('/api/diagnostics', async () => {
+  app.get('/api/diagnostics', async (request) => {
+    const allIncidents = diagnosticEngine.getIncidents();
+    const incidents = request.user ? filterIncidentsForUser(request.user, allIncidents) : allIncidents;
     return {
-      incidents: diagnosticEngine.getIncidents(),
+      incidents,
       markdown: diagnosticEngine.generateMarkdownReport(),
       terminal3: diagnosticEngine.generateTerminal3Report(),
     };
@@ -1291,7 +1918,15 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
   });
 
   app.get<{ Params: { code: string } }>('/api/presets/:code', async (request, reply) => {
-    const preset = presetStore.getPreset(request.params.code);
+    let preset = mongoPersistence.isActive()
+      ? await mongoPersistence.findPresetByCode(request.params.code)
+      : presetStore.getPreset(request.params.code);
+    if (!preset && mongoPersistence.isActive()) {
+      preset = presetStore.getPreset(request.params.code);
+    }
+    if (preset) {
+      presetStore.upsertPresetRecord(preset);
+    }
     if (!preset) {
       return reply.code(404).send({ error: `Preset "${request.params.code}" no encontrado` });
     }
@@ -1317,7 +1952,15 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
       });
     }
 
-    const preset = presetStore.getPreset(parsed.data.code);
+    let preset = mongoPersistence.isActive()
+      ? await mongoPersistence.findPresetByCode(parsed.data.code)
+      : presetStore.getPreset(parsed.data.code);
+    if (!preset && mongoPersistence.isActive()) {
+      preset = presetStore.getPreset(parsed.data.code);
+    }
+    if (preset) {
+      presetStore.upsertPresetRecord(preset);
+    }
     if (!preset) {
       return reply.code(404).send({
         error: `No se encontró ningún preset con el código "${parsed.data.code}"`,
@@ -1337,12 +1980,16 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
     });
 
     const scheduleSnapshot = scheduleStateStore.getSnapshot();
-    broadcastJson(wss, {
-      type: 'schedule:update',
-      schedule: scheduleSnapshot,
-      nextRunTimestamps: scheduleSnapshot,
-    });
-    await broadcastStateUpdate();
+    for (const [client, wsUser] of wsClients.entries()) {
+      if (request.user && wsUser.id !== request.user.id) continue;
+      const scoped = filterScheduleForUser(wsUser, scheduleSnapshot);
+      sendSocketJson(client, {
+        type: 'schedule:update',
+        schedule: scoped,
+        nextRunTimestamps: scoped,
+      });
+    }
+    await broadcastStateUpdate(request.user?.id);
 
     const envelope = await buildStateEnvelope();
     return {
@@ -1359,12 +2006,46 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
     };
   });
 
-  // --- Editable Minigames / Trivia DB (`minigames-db.json`) & Live Learning ---
+  // --- Editable Minigames / Trivia DB (MongoDB Atlas `MinigameEntry` authoritative) & Live Learning ---
+
+  async function readFreshMinigameDictionary() {
+    if (mongoPersistence.isActive()) {
+      const fromDb = await mongoPersistence.getAllMinigameEntries();
+      const flat: Array<{ category: MinigameType; question: string; answer: string }> = [];
+      for (const category of MINIGAME_TYPES) {
+        for (const [question, answer] of Object.entries(fromDb[category])) {
+          flat.push({ category, question, answer });
+        }
+      }
+      minigameDictionaryStore.hydrateFromEntries(flat);
+      return fromDb;
+    }
+    return minigameDictionaryStore.getAll();
+  }
+
+  app.get('/api/minigames', async () => {
+    const dictionary = await readFreshMinigameDictionary();
+    const counts: Record<MinigameType, number> = {
+      trivia: Object.keys(dictionary.trivia).length,
+      emoji: Object.keys(dictionary.emoji).length,
+      pelicula: Object.keys(dictionary.pelicula).length,
+      anime: Object.keys(dictionary.anime).length,
+    };
+    const totalCount = counts.trivia + counts.emoji + counts.pelicula + counts.anime;
+    return {
+      dictionary,
+      counts,
+      totalCount,
+      source: mongoPersistence.isActive() ? 'mongodb' : 'local',
+    };
+  });
 
   app.get('/api/minigames/dictionary', async () => {
+    const dictionary = await readFreshMinigameDictionary();
     return {
-      dictionary: minigameDictionaryStore.getAll(),
-      filePath: minigameDictionaryStore.filePath,
+      dictionary,
+      filePath: mongoPersistence.isActive() ? 'mongodb:minigame_entries' : minigameDictionaryStore.filePath,
+      source: mongoPersistence.isActive() ? 'mongodb' : 'local',
     };
   });
 
@@ -1376,25 +2057,91 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
         details: parsed.error.message,
       });
     }
+    await mongoPersistence.persistMinigameEntry(
+      parsed.data.type as MinigameType,
+      parsed.data.question,
+      parsed.data.answer,
+      parsed.data.previousQuestion,
+      'manual',
+    );
     const updated = await minigameDictionaryStore.upsertEntry(
       parsed.data.type as MinigameType,
       parsed.data.question,
       parsed.data.answer,
       parsed.data.previousQuestion,
     );
-    await mongoPersistence.persistMinigameEntry(
-      parsed.data.type as MinigameType,
-      parsed.data.question,
-      parsed.data.answer,
-      parsed.data.previousQuestion,
-    );
+    const freshDictionary = mongoPersistence.isActive()
+      ? await readFreshMinigameDictionary()
+      : updated;
     liveLogStore.append({
       level: 'success',
       source: 'minigames',
       message: `Diccionario (${parsed.data.type}) actualizado: "${parsed.data.question.slice(0, 60)}" -> "${parsed.data.answer}".`,
     });
-    return reply.code(201).send({ ok: true, dictionary: updated });
+    return reply.code(201).send({ ok: true, dictionary: freshDictionary });
   });
+
+  const handleBulkMinigamesImport = async (
+    request: FastifyRequest,
+    reply: import('fastify').FastifyReply,
+  ) => {
+    const parsed = MinigameBulkImportSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: 'Lote de minijuegos inválido',
+        details: parsed.error.message,
+      });
+    }
+
+    const batch: Array<{ category: MinigameType; question: string; answer: string }> = [];
+    if ('entries' in parsed.data) {
+      for (const item of parsed.data.entries) {
+        batch.push({
+          category: item.category,
+          question: item.question.trim(),
+          answer: item.answer.trim(),
+        });
+      }
+    } else {
+      for (const category of MINIGAME_TYPES) {
+        const section = parsed.data[category];
+        if (!section) continue;
+        for (const [question, answer] of Object.entries(section)) {
+          const cleanQ = question.trim();
+          const cleanA = answer.trim();
+          if (cleanQ && cleanA) {
+            batch.push({ category, question: cleanQ, answer: cleanA });
+          }
+        }
+      }
+    }
+
+    if (batch.length === 0) {
+      return reply.code(400).send({ error: 'El lote no contiene entradas válidas' });
+    }
+
+    if (mongoPersistence.isActive()) {
+      await mongoPersistence.bulkPersistMinigameEntries(batch, 'manual');
+    }
+    for (const item of batch) {
+      await minigameDictionaryStore.upsertEntry(item.category, item.question, item.answer);
+    }
+
+    const freshDictionary = await readFreshMinigameDictionary();
+    liveLogStore.append({
+      level: 'success',
+      source: 'minigames',
+      message: `Importación masiva completada: ${batch.length} entrada(s) guardadas en MinigameEntry.`,
+    });
+    return reply.code(201).send({
+      ok: true,
+      importedCount: batch.length,
+      dictionary: freshDictionary,
+    });
+  };
+
+  app.post('/api/minigames/bulk', handleBulkMinigamesImport);
+  app.post('/api/minigames/import', handleBulkMinigamesImport);
 
   app.delete('/api/minigames/dictionary', async (request, reply) => {
     const parsed = MinigameDictionaryDeleteSchema.safeParse(request.body);
@@ -1404,20 +2151,24 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
         details: parsed.error.message,
       });
     }
-    const updated = await minigameDictionaryStore.deleteEntry(
-      parsed.data.type as MinigameType,
-      parsed.data.question,
-    );
     await mongoPersistence.deleteMinigameEntry(
       parsed.data.type as MinigameType,
       parsed.data.question,
     );
-    return { ok: true, dictionary: updated };
+    const updated = await minigameDictionaryStore.deleteEntry(
+      parsed.data.type as MinigameType,
+      parsed.data.question,
+    );
+    const freshDictionary = mongoPersistence.isActive()
+      ? await readFreshMinigameDictionary()
+      : updated;
+    return { ok: true, dictionary: freshDictionary };
   });
 
-  app.get('/api/minigames/pending', async () => {
+  app.get('/api/minigames/pending', async (request) => {
+    const allPending = engineManager.minigameResponder.getPendingUnknownQuestions();
     return {
-      pending: engineManager.minigameResponder.getPendingUnknownQuestions(),
+      pending: request.user ? filterPendingQuestionsForUser(request.user, allPending) : allPending,
     };
   });
 
@@ -1431,15 +2182,19 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
     }
 
     const { id, category, questionText, answer, accountId, channelId, messageId } = parsed.data;
+    if (!(await assertAccountAccess(request, reply, accountId))) return;
 
     try {
       const sentMessage = await engineManager.sendAccountMessage(accountId, answer, channelId);
+      await mongoPersistence.persistMinigameEntry(category, questionText, answer, undefined, 'manual');
       const updatedDict = await minigameDictionaryStore.upsertEntry(
         category,
         questionText,
         answer,
       );
-      await mongoPersistence.persistMinigameEntry(category, questionText, answer);
+      const freshDictionary = mongoPersistence.isActive()
+        ? await readFreshMinigameDictionary()
+        : updatedDict;
       engineManager.minigameResponder.resolvePendingQuestion({
         id,
         category,
@@ -1451,18 +2206,24 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
         level: 'success',
         source: 'minigames',
         accountId,
-        message: `[Aprendizaje:${category}] Enviado "${answer}" y guardado "${questionText.slice(0, 60)}" en minigames-db.json.`,
+        message: `[Aprendizaje:${category}] Enviado "${answer}" y guardado "${questionText.slice(0, 60)}" en ${
+          mongoPersistence.isActive() ? 'MongoDB Atlas' : 'minigames-db.json'
+        }.`,
         metadata: { category, questionText, answer, channelId },
       });
 
-      broadcastJson(wss, {
-        type: 'minigame:question_learned',
-        id: id ?? null,
-        category,
-        questionText,
-        answer,
-        messageId: messageId ?? null,
-      });
+      for (const [client, wsUser] of wsClients.entries()) {
+        if (wsUser.role === 'admin' || getOwnedAccountIdsForUser(wsUser.id).has(accountId)) {
+          sendSocketJson(client, {
+            type: 'minigame:question_learned',
+            id: id ?? null,
+            category,
+            questionText,
+            answer,
+            messageId: messageId ?? null,
+          });
+        }
+      }
 
       return {
         ok: true,
@@ -1471,8 +2232,8 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
         answer,
         dryRun: repository.currentState.dryRun,
         sentMessage,
-        entries: updatedDict[category],
-        dictionary: updatedDict,
+        entries: freshDictionary[category],
+        dictionary: freshDictionary,
       };
     } catch (err) {
       return reply.code(400).send({
@@ -1488,11 +2249,14 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
         error: 'Categoría inválida. Usa: trivia, emoji, pelicula o anime.',
       });
     }
-    const entries = minigameDictionaryStore.getCategory(parsedCat.data);
+    const entries = mongoPersistence.isActive()
+      ? await mongoPersistence.getMinigameEntriesByCategory(parsedCat.data)
+      : minigameDictionaryStore.getCategory(parsedCat.data);
     return {
       category: parsedCat.data,
       entries,
       count: Object.keys(entries).length,
+      source: mongoPersistence.isActive() ? 'mongodb' : 'local',
     };
   });
 
@@ -1503,6 +2267,43 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
         error: 'Categoría inválida. Usa: trivia, emoji, pelicula o anime.',
       });
     }
+
+    // Support both single entry `{ question, answer }` and bulk `{ entries: [...] | Record<string, string> }`
+    const parsedBulk = MinigameCategoryBulkSchema.safeParse(request.body);
+    if (parsedBulk.success) {
+      const batch = Array.isArray(parsedBulk.data.entries)
+        ? parsedBulk.data.entries.map((item) => ({
+            category: parsedCat.data,
+            question: item.question.trim(),
+            answer: item.answer.trim(),
+          }))
+        : Object.entries(parsedBulk.data.entries)
+            .map(([question, answer]) => ({
+              category: parsedCat.data,
+              question: question.trim(),
+              answer: answer.trim(),
+            }))
+            .filter((item) => item.question.length > 0 && item.answer.length > 0);
+
+      if (batch.length === 0) {
+        return reply.code(400).send({ error: 'El lote de preguntas está vacío' });
+      }
+      if (mongoPersistence.isActive()) {
+        await mongoPersistence.bulkPersistMinigameEntries(batch, 'manual');
+      }
+      for (const item of batch) {
+        await minigameDictionaryStore.upsertEntry(item.category, item.question, item.answer);
+      }
+      const freshDictionary = await readFreshMinigameDictionary();
+      return reply.code(201).send({
+        ok: true,
+        category: parsedCat.data,
+        importedCount: batch.length,
+        entries: freshDictionary[parsedCat.data],
+        dictionary: freshDictionary,
+      });
+    }
+
     const parsedBody = MinigameCategoryUpsertSchema.safeParse(request.body);
     if (!parsedBody.success) {
       return reply.code(400).send({
@@ -1510,23 +2311,27 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
         details: parsedBody.error.message,
       });
     }
+    await mongoPersistence.persistMinigameEntry(
+      parsedCat.data,
+      parsedBody.data.question,
+      parsedBody.data.answer,
+      parsedBody.data.previousQuestion,
+      'manual',
+    );
     const updated = await minigameDictionaryStore.upsertEntry(
       parsedCat.data,
       parsedBody.data.question,
       parsedBody.data.answer,
       parsedBody.data.previousQuestion,
     );
-    await mongoPersistence.persistMinigameEntry(
-      parsedCat.data,
-      parsedBody.data.question,
-      parsedBody.data.answer,
-      parsedBody.data.previousQuestion,
-    );
+    const freshDictionary = mongoPersistence.isActive()
+      ? await readFreshMinigameDictionary()
+      : updated;
     return reply.code(201).send({
       ok: true,
       category: parsedCat.data,
-      entries: updated[parsedCat.data],
-      dictionary: updated,
+      entries: freshDictionary[parsedCat.data],
+      dictionary: freshDictionary,
     });
   });
 
@@ -1546,29 +2351,39 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
           details: parsedBody.error.message,
         });
       }
+      await mongoPersistence.deleteMinigameEntry(parsedCat.data, parsedBody.data.question);
       const updated = await minigameDictionaryStore.deleteEntry(
         parsedCat.data,
         parsedBody.data.question,
       );
-      await mongoPersistence.deleteMinigameEntry(parsedCat.data, parsedBody.data.question);
+      const freshDictionary = mongoPersistence.isActive()
+        ? await readFreshMinigameDictionary()
+        : updated;
       return {
         ok: true,
         category: parsedCat.data,
-        entries: updated[parsedCat.data],
-        dictionary: updated,
+        entries: freshDictionary[parsedCat.data],
+        dictionary: freshDictionary,
       };
     },
   );
 
-  // --- Admin Monitoring & Documentation Endpoints (strictly role === "admin") ---
+  // --- Admin Monitoring, Role Management & Global Minigames Endpoints (strictly role === "admin") ---
 
-  function buildAdminOverview() {
-    const generatedAt = new Date().toISOString();
-    const state = repository.currentState;
+  async function loadAdminUsersSummary() {
     const engineStatuses = engineManager.getAccountStatuses();
     const statusByAccountId = new Map(engineStatuses.map((s) => [s.accountId, s]));
 
-    const users = userAuthStore.listUsersForAdmin().map((u) => ({
+    if (mongoPersistence.isActive()) {
+      const dbUsers = await mongoPersistence.listAllUsersWithAccounts(
+        commandRegistry.createDefaultCommands(),
+      );
+      for (const u of dbUsers) {
+        userAuthStore.upsertUserRecord(u);
+      }
+    }
+
+    return userAuthStore.listUsersForAdmin().map((u) => ({
       id: u.id,
       username: u.username,
       email: u.email,
@@ -1589,6 +2404,12 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
         };
       }),
     }));
+  }
+
+  async function buildAdminOverview() {
+    const generatedAt = new Date().toISOString();
+    const state = repository.currentState;
+    const users = await loadAdminUsersSummary();
 
     const commandAudit: Array<{
       accountId: string;
@@ -1642,16 +2463,31 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
       0,
     );
 
+    const recentActivity = liveLogStore.getLogs(25).map((log) => ({
+      id: log.id,
+      timestamp: log.timestamp,
+      level: log.level,
+      source: log.source,
+      accountId: log.accountId,
+      message: log.message,
+    }));
+
     return {
       generatedAt,
       serviceRunning: engineManager.isRunning(),
       dryRun: state.dryRun,
       users,
       commandAudit,
+      recentActivity,
       metrics: {
         totalUsers: users.length,
         totalDiscordAccounts: users.reduce((sum, u) => sum + u.totalDiscordAccounts, 0),
         activeDiscordAccounts: users.reduce((sum, u) => sum + u.activeDiscordAccounts, 0),
+        connectedGatewayAccounts: users.reduce(
+          (sum, u) =>
+            sum + u.gatewayStates.filter((g) => g.connectionState === 'CONNECTED').length,
+          0,
+        ),
         totalCommandsTracked: commandAudit.length,
         totalCommandsExecuted: totalSuccess + totalFailures,
         totalSuccess,
@@ -1662,7 +2498,9 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
     };
   }
 
-  function buildAdminMarkdownReport(overview: ReturnType<typeof buildAdminOverview>): string {
+  function buildAdminMarkdownReport(
+    overview: Awaited<ReturnType<typeof buildAdminOverview>>,
+  ): string {
     const lines: string[] = [
       '# Farmea — Reporte Operativo de Administrador',
       '',
@@ -1701,17 +2539,150 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
     return lines.join('\n');
   }
 
-  app.get('/api/admin/overview', async () => {
+  app.get('/api/admin/users', { preHandler: requireAdmin }, async () => {
+    const users = await loadAdminUsersSummary();
+    return {
+      users,
+      totalUsers: users.length,
+      totalActiveAccounts: users.reduce((sum, u) => sum + u.activeDiscordAccounts, 0),
+    };
+  });
+
+  app.patch<{ Params: { id: string } }>(
+    '/api/admin/users/:id/role',
+    { preHandler: requireAdmin },
+    async (request, reply) => {
+      const parsed = AdminUpdateRoleSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: 'Rol inválido. Usa "admin" o "user".',
+          details: parsed.error.message,
+        });
+      }
+
+      const targetId = request.params.id;
+      const newRole = parsed.data.role;
+      const requester = request.user!;
+
+      if (targetId === requester.id && newRole !== 'admin') {
+        return reply.code(400).send({
+          error: 'No puedes quitarte tus propios permisos de administrador.',
+        });
+      }
+
+      const allUsers = await loadAdminUsersSummary();
+      const targetUser = allUsers.find((u) => u.id === targetId);
+      if (!targetUser) {
+        return reply.code(404).send({
+          error: `Usuario "${targetId}" no encontrado.`,
+        });
+      }
+
+      if (newRole !== 'admin') {
+        if (userAuthStore.isConfiguredAdmin(targetUser.username)) {
+          return reply.code(400).send({
+            error: 'No se puede degradar al administrador principal configurado en el sistema.',
+          });
+        }
+        const adminCount = allUsers.filter((u) => u.role === 'admin').length;
+        if (targetUser.role === 'admin' && adminCount <= 1) {
+          return reply.code(400).send({
+            error: 'No se puede quitar el rol al único administrador activo del sistema.',
+          });
+        }
+      }
+
+      if (mongoPersistence.isActive()) {
+        await mongoPersistence.updateUserRole(targetId, newRole);
+      }
+      const updatedUser = await userAuthStore.updateUserRole(targetId, newRole);
+
+      liveLogStore.append({
+        level: 'info',
+        source: 'admin',
+        message: `Admin "${requester.username}" cambió el rol de "${updatedUser.username}" a "${newRole}".`,
+        metadata: { actorUserId: requester.id, targetUserId: targetId, role: newRole },
+      });
+
+      return {
+        ok: true,
+        user: updatedUser,
+      };
+    },
+  );
+
+  app.get('/api/admin/overview', { preHandler: requireAdmin }, async () => {
     return buildAdminOverview();
   });
 
-  app.get('/api/admin/report', async () => {
-    const overview = buildAdminOverview();
+  app.get('/api/admin/report', { preHandler: requireAdmin }, async () => {
+    const overview = await buildAdminOverview();
     return {
       generatedAt: overview.generatedAt,
       json: overview,
       markdown: buildAdminMarkdownReport(overview),
     };
+  });
+
+  app.get('/api/admin/minigames', { preHandler: requireAdmin }, async () => {
+    const dictionary = await readFreshMinigameDictionary();
+    const counts: Record<MinigameType, number> = {
+      trivia: Object.keys(dictionary.trivia).length,
+      emoji: Object.keys(dictionary.emoji).length,
+      pelicula: Object.keys(dictionary.pelicula).length,
+      anime: Object.keys(dictionary.anime).length,
+    };
+    return {
+      dictionary,
+      counts,
+      totalCount: counts.trivia + counts.emoji + counts.pelicula + counts.anime,
+      source: mongoPersistence.isActive() ? 'mongodb' : 'local',
+    };
+  });
+
+  app.post('/api/admin/minigames', { preHandler: requireAdmin }, async (request, reply) => {
+    const parsed = MinigameDictionaryUpsertSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: 'Par pregunta/respuesta inválido',
+        details: parsed.error.message,
+      });
+    }
+    await mongoPersistence.persistMinigameEntry(
+      parsed.data.type as MinigameType,
+      parsed.data.question,
+      parsed.data.answer,
+      parsed.data.previousQuestion,
+      'manual',
+    );
+    await minigameDictionaryStore.upsertEntry(
+      parsed.data.type as MinigameType,
+      parsed.data.question,
+      parsed.data.answer,
+      parsed.data.previousQuestion,
+    );
+    const dictionary = await readFreshMinigameDictionary();
+    return reply.code(201).send({ ok: true, dictionary });
+  });
+
+  app.delete('/api/admin/minigames', { preHandler: requireAdmin }, async (request, reply) => {
+    const parsed = MinigameDictionaryDeleteSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: 'Solicitud inválida para eliminar entrada del diccionario',
+        details: parsed.error.message,
+      });
+    }
+    await mongoPersistence.deleteMinigameEntry(
+      parsed.data.type as MinigameType,
+      parsed.data.question,
+    );
+    await minigameDictionaryStore.deleteEntry(
+      parsed.data.type as MinigameType,
+      parsed.data.question,
+    );
+    const dictionary = await readFreshMinigameDictionary();
+    return { ok: true, dictionary };
   });
 
   // --- Backup export / import ---

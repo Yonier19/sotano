@@ -3,14 +3,17 @@ import os from 'node:os';
 import path from 'node:path';
 import mongoose from 'mongoose';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MinigameDictionaryStore } from '../commands/minigames/minigame-answers.js';
+import {
+  MinigameDictionaryStore,
+  normalizeMinigameKey,
+} from '../commands/minigames/minigame-answers.js';
 import { createDefaultCommandRegistry } from '../core/commandRegistry.js';
 import { LiveLogStore } from '../data/liveLogStore.js';
 import { LocalRepository } from '../data/localRepository.js';
 import { PresetStore } from '../data/presetStore.js';
 import { ScheduleStateStore } from '../data/scheduleStateStore.js';
 import { InMemorySecretStore } from '../data/secureStorage.js';
-import { UserAuthStore } from '../data/userAuthStore.js';
+import { UserAuthStore, isBcryptHash, verifyPassword } from '../data/userAuthStore.js';
 import { DiagnosticEngine } from '../diagnostic/diagnosticEngine.js';
 import {
   AccountProfileModel,
@@ -182,6 +185,21 @@ function createInMemoryMongoModels() {
         }
         return existing;
       },
+      seedIfMissing: async (batch) => {
+        for (const item of batch) {
+          const exists = minigames.some(
+            (m) =>
+              m.category === item.category &&
+              m.normalizedQuestion === item.normalizedQuestion,
+          );
+          if (!exists) {
+            minigames.push({
+              _id: new mongoose.Types.ObjectId(),
+              ...item,
+            });
+          }
+        }
+      },
       deleteOne: async (filter) => {
         const idx = minigames.findIndex((m) =>
           matchesFilter(m as unknown as Record<string, unknown>, filter),
@@ -204,7 +222,7 @@ describe('MongoDB Atlas + Mongoose Persistence Layer for Farmea', () => {
   });
 
   afterEach(async () => {
-    await fs.rm(tempDir, { recursive: true, force: true });
+    await fs.rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   it('1) encrypts and decrypts Discord tokens with AES-256-GCM using ENCRYPTION_KEY', () => {
@@ -596,6 +614,283 @@ describe('MongoDB Atlas + Mongoose Persistence Layer for Farmea', () => {
       expect(resumedNextRun!).toBeGreaterThanOrEqual(persistedNextRun);
     } finally {
       await engine2.stopService();
+    }
+  }, 30_000);
+
+  it('5) enforces bcrypt auth, direct MongoDB login/password change with empty RAM, HTTP 409 on duplicate username/email, PATCH persistence, bulk MinigameEntry Atlas CRUD, and prevents createServer() from wiping hydrated Render state', async () => {
+    const { models, collections } = createInMemoryMongoModels();
+    const mongoPersistence = new MongoPersistenceService({
+      enabled: true,
+      encryptionKey: TEST_ENCRYPTION_KEY,
+      models,
+    });
+
+    // --- Boot #1 (Mongo-only mode: disableDiskPersistence = true, zero local JSON files!) ---
+    const dir1 = path.join(tempDir, 'mongo-only-1');
+    const repo1 = new LocalRepository({
+      configFilePath: path.join(dir1, 'state.json'),
+      secretStore: new InMemorySecretStore(),
+      disableDiskPersistence: true,
+    });
+    await repo1.init();
+    const registry1 = createDefaultCommandRegistry();
+    await repo1.mergeDefaultCommands(registry1.createDefaultCommands());
+
+    const userAuth1 = new UserAuthStore({
+      filePath: path.join(dir1, 'users.json'),
+      secretStore: repo1.getSecretStore(),
+      jwtSecret: 'test-atlas-jwt-secret',
+      disableDiskPersistence: true,
+    });
+    const preset1 = new PresetStore({
+      filePath: path.join(dir1, 'presets.json'),
+      disableDiskPersistence: true,
+    });
+    const mgStore1 = new MinigameDictionaryStore({
+      filePath: path.join(dir1, 'minigames.json'),
+      initialDictionary: { trivia: {}, emoji: {}, pelicula: {}, anime: {} },
+      disableDiskPersistence: true,
+    });
+
+    const app1 = await createServer({
+      repository: repo1,
+      liveLogStore: new LiveLogStore(),
+      scheduleStateStore: new ScheduleStateStore(),
+      commandRegistry: registry1,
+      userAuthStore: userAuth1,
+      presetStore: preset1,
+      minigameDictionaryStore: mgStore1,
+      mongoPersistence,
+      serveFrontendStatic: false,
+    });
+
+    try {
+      // 1) Register user with email -> persisted directly in MongoDB with bcrypt hash
+      const regRes = await app1.inject({
+        method: 'POST',
+        url: '/api/auth/register',
+        payload: {
+          username: 'AtlasAdmin',
+          email: 'atlas@farmea.dev',
+          password: 'InitialPassword123',
+        },
+      });
+      expect(regRes.statusCode).toBe(201);
+      const { token: jwt1 } = regRes.json() as { token: string };
+      const auth1 = { authorization: `Bearer ${jwt1}` };
+
+      expect(collections.users).toHaveLength(1);
+      expect(isBcryptHash(collections.users[0]!.passwordHash)).toBe(true);
+      expect(verifyPassword('InitialPassword123', collections.users[0]!.passwordHash)).toBe(true);
+
+      // 2) Duplicate username & duplicate email return HTTP 409
+      const dupUser = await app1.inject({
+        method: 'POST',
+        url: '/api/auth/register',
+        payload: {
+          username: 'atlasadmin',
+          email: 'other@farmea.dev',
+          password: 'Password1234',
+        },
+      });
+      expect(dupUser.statusCode).toBe(409);
+
+      const dupEmail = await app1.inject({
+        method: 'POST',
+        url: '/api/auth/register',
+        payload: {
+          username: 'SecondUser',
+          email: 'ATLAS@farmea.dev',
+          password: 'Password1234',
+        },
+      });
+      expect(dupEmail.statusCode).toBe(409);
+
+      // 3) Change password via PUT /api/auth/password -> persisted in MongoDB with new bcrypt hash
+      const pwRes = await app1.inject({
+        method: 'PUT',
+        url: '/api/auth/password',
+        headers: auth1,
+        payload: {
+          currentPassword: 'InitialPassword123',
+          newPassword: 'UpdatedPassword999',
+        },
+      });
+      expect(pwRes.statusCode).toBe(200);
+      expect(isBcryptHash(collections.users[0]!.passwordHash)).toBe(true);
+      expect(verifyPassword('UpdatedPassword999', collections.users[0]!.passwordHash)).toBe(true);
+
+      // 4) Create account + PATCH channelId & settings -> persisted in MongoDB
+      const accCreate = await app1.inject({
+        method: 'POST',
+        url: '/api/accounts',
+        headers: auth1,
+        payload: {
+          id: 'acc-patch-1',
+          alias: 'Cuenta Manual',
+          channelId: '111222333444',
+          enabled: false,
+          token: 'DISCORD_MANUAL_TOKEN_1',
+        },
+      });
+      expect(accCreate.statusCode).toBe(201);
+
+      const accPatch = await app1.inject({
+        method: 'PATCH',
+        url: '/api/accounts/acc-patch-1',
+        headers: auth1,
+        payload: { channelId: '999888777666', alias: 'Cuenta Editada' },
+      });
+      expect(accPatch.statusCode).toBe(200);
+      expect(accPatch.json().account.channelId).toBe('999888777666');
+
+      const settingsPatch = await app1.inject({
+        method: 'PATCH',
+        url: '/api/config/settings',
+        headers: auth1,
+        payload: { sotanoBotId: '555666777888' },
+      });
+      expect(settingsPatch.statusCode).toBe(200);
+      expect(settingsPatch.json().settings.sotanoBotId).toBe('555666777888');
+
+      // 5) Bulk upload trivia questions via POST /api/minigames/bulk -> persisted in MongoDB MinigameEntry
+      const bulkRes = await app1.inject({
+        method: 'POST',
+        url: '/api/minigames/bulk',
+        headers: auth1,
+        payload: {
+          entries: [
+            {
+              category: 'trivia',
+              question: '¿Cuál es la capital de Perú?',
+              answer: 'Lima',
+            },
+            {
+              category: 'trivia',
+              question: '¿Cuál es el satélite natural de la Tierra?',
+              answer: 'Luna',
+            },
+          ],
+        },
+      });
+      expect(bulkRes.statusCode).toBe(201);
+      expect(bulkRes.json().importedCount).toBe(2);
+      expect(
+        collections.minigames.some(
+          (m) =>
+            m.category === 'trivia' &&
+            m.normalizedQuestion === normalizeMinigameKey('trivia', '¿Cuál es la capital de Perú?') &&
+            m.answer === 'Lima',
+        ),
+      ).toBe(true);
+    } finally {
+      await app1.close();
+    }
+
+    // --- Boot #2 (Fresh empty RAM, zero JSON files, hydrateAll + createServer like Render!) ---
+    const dir2 = path.join(tempDir, 'mongo-only-2-render');
+    const repo2 = new LocalRepository({
+      configFilePath: path.join(dir2, 'state.json'),
+      secretStore: new InMemorySecretStore(),
+      disableDiskPersistence: true,
+    });
+    await repo2.init();
+    const registry2 = createDefaultCommandRegistry();
+    await repo2.mergeDefaultCommands(registry2.createDefaultCommands());
+
+    const userAuth2 = new UserAuthStore({
+      filePath: path.join(dir2, 'users.json'),
+      secretStore: repo2.getSecretStore(),
+      jwtSecret: 'test-atlas-jwt-secret',
+      disableDiskPersistence: true,
+    });
+    const preset2 = new PresetStore({
+      filePath: path.join(dir2, 'presets.json'),
+      disableDiskPersistence: true,
+    });
+    const mgStore2 = new MinigameDictionaryStore({
+      filePath: path.join(dir2, 'minigames.json'),
+      initialDictionary: { trivia: {}, emoji: {}, pelicula: {}, anime: {} },
+      disableDiskPersistence: true,
+    });
+
+    const mongoBoot2 = new MongoPersistenceService({
+      enabled: true,
+      encryptionKey: TEST_ENCRYPTION_KEY,
+      models,
+    });
+
+    await mongoBoot2.hydrateAll({
+      repository: repo2,
+      userAuthStore: userAuth2,
+      presetStore: preset2,
+      minigameDictionaryStore: mgStore2,
+      scheduleStateStore: new ScheduleStateStore(),
+      commandRegistry: registry2,
+    });
+
+    // Regression check: passing hydrated stores into createServer() MUST NOT wipe them!
+    const app2 = await createServer({
+      repository: repo2,
+      liveLogStore: new LiveLogStore(),
+      scheduleStateStore: new ScheduleStateStore(),
+      commandRegistry: registry2,
+      userAuthStore: userAuth2,
+      presetStore: preset2,
+      minigameDictionaryStore: mgStore2,
+      mongoPersistence: mongoBoot2,
+      serveFrontendStatic: false,
+    });
+
+    try {
+      // Even with a fresh UserAuthStore (zero RAM cache), login reads directly from MongoDB Atlas!
+      const badLogin = await app2.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        payload: { username: 'AtlasAdmin', password: 'InitialPassword123' },
+      });
+      expect(badLogin.statusCode).toBe(401);
+
+      const goodLogin = await app2.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        payload: { username: 'atlas@farmea.dev', password: 'UpdatedPassword999' },
+      });
+      expect(goodLogin.statusCode).toBe(200);
+      const { token: jwt2 } = goodLogin.json() as { token: string };
+      const auth2 = { authorization: `Bearer ${jwt2}` };
+
+      // Persisted disabled account, edited channelId, decrypted token & manual settings survived Render restart!
+      const stateRes = await app2.inject({
+        method: 'GET',
+        url: '/api/state',
+        headers: auth2,
+      });
+      expect(stateRes.statusCode).toBe(200);
+      const stateJson = stateRes.json();
+      expect(stateJson.state.settings.sotanoBotId).toBe('555666777888');
+      expect(stateJson.accounts).toHaveLength(1);
+      expect(stateJson.accounts[0]).toMatchObject({
+        id: 'acc-patch-1',
+        alias: 'Cuenta Editada',
+        channelId: '999888777666',
+        hasToken: true,
+      });
+
+      // GET /api/minigames reads directly from MongoDB Atlas
+      const mgRes = await app2.inject({
+        method: 'GET',
+        url: '/api/minigames',
+        headers: auth2,
+      });
+      expect(mgRes.statusCode).toBe(200);
+      expect(mgRes.json().source).toBe('mongodb');
+      expect(mgRes.json().dictionary.trivia['¿Cuál es la capital de Perú?']).toBe('Lima');
+      expect(mgRes.json().dictionary.trivia['¿Cuál es el satélite natural de la Tierra?']).toBe(
+        'Luna',
+      );
+    } finally {
+      await app2.close();
     }
   });
 });

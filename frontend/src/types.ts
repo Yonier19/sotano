@@ -404,16 +404,33 @@ export interface AdminCommandAuditRow {
   lastReason: string | null;
 }
 
+export interface AdminUsersResponse {
+  users: AdminUserSummary[];
+  totalUsers: number;
+  totalActiveAccounts: number;
+}
+
+export interface AdminRecentActivityItem {
+  id: string;
+  timestamp: number;
+  level: ConsoleLogLevel;
+  source: string;
+  accountId?: string;
+  message: string;
+}
+
 export interface AdminOverviewResponse {
   generatedAt: string;
   serviceRunning: boolean;
   dryRun: boolean;
   users: AdminUserSummary[];
   commandAudit: AdminCommandAuditRow[];
+  recentActivity?: AdminRecentActivityItem[];
   metrics: {
     totalUsers: number;
     totalDiscordAccounts: number;
     activeDiscordAccounts: number;
+    connectedGatewayAccounts?: number;
     totalCommandsTracked: number;
     totalCommandsExecuted: number;
     totalSuccess: number;

@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { isIrrelevantSotanoText } from '../commands/minigames/sotanoMessageFilter.js';
 import { DiagnosticSanitizer } from './diagnosticSanitizer.js';
 
 export type DiagnosticIncidentKind = 'ERROR' | 'MISSING_FEATURE' | 'UNHANDLED';
@@ -55,6 +56,39 @@ export class DiagnosticEngine extends EventEmitter {
     const cleanDetail = this.sanitizer.sanitizeText(input.detail.trim());
     const cleanSample =
       input.sample !== undefined ? this.sanitizer.sanitizeObject(input.sample) : undefined;
+
+    const sampleText =
+      cleanSample !== undefined
+        ? (() => {
+            try {
+              return JSON.stringify(cleanSample);
+            } catch {
+              return '';
+            }
+          })()
+        : '';
+    const combinedText = [cleanTitle, cleanDetail, sampleText].filter(Boolean).join('\n');
+    const isSotanoNoiseCandidate =
+      input.kind === 'UNHANDLED' ||
+      input.kind === 'MISSING_FEATURE' ||
+      /minigame|sotano|missionmanager|event-listener/i.test(cleanSource);
+
+    if (isSotanoNoiseCandidate && isIrrelevantSotanoText(combinedText)) {
+      const nowIso = new Date().toISOString();
+      return {
+        fingerprint: buildFingerprint(input.kind, cleanSource, cleanTitle),
+        kind: input.kind,
+        source: cleanSource,
+        title: cleanTitle,
+        detail: cleanDetail,
+        accountId: input.accountId,
+        commandId: input.commandId,
+        count: 0,
+        firstSeenAt: nowIso,
+        lastSeenAt: nowIso,
+        sample: cleanSample,
+      };
+    }
 
     const fingerprint = buildFingerprint(input.kind, cleanSource, cleanTitle);
     const nowIso = new Date().toISOString();

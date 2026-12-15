@@ -53,6 +53,8 @@ export interface PresetStoreOptions {
   filePath?: string;
   codeLength?: number;
   randomBytesFn?: (size: number) => Buffer;
+  /** When true (MongoDB Atlas mode), never read or write local `presets.json` on disk. */
+  disableDiskPersistence?: boolean;
 }
 
 /**
@@ -141,6 +143,8 @@ export class PresetStore {
   public readonly filePath: string;
   private readonly codeLength: number;
   private readonly randomBytesFn: (size: number) => Buffer;
+  private readonly disableDiskPersistence: boolean;
+  private hydratedFromMongo = false;
   private presets = new Map<string, StoredPreset>();
   private writeQueue: Promise<void> = Promise.resolve();
 
@@ -148,6 +152,7 @@ export class PresetStore {
     this.filePath = options.filePath ?? path.resolve(process.cwd(), 'data', 'presets.json');
     this.codeLength = options.codeLength ?? DEFAULT_PRESET_CODE_LENGTH;
     this.randomBytesFn = options.randomBytesFn ?? crypto.randomBytes;
+    this.disableDiskPersistence = options.disableDiskPersistence ?? false;
   }
 
   private enqueue<T>(op: () => Promise<T>): Promise<T> {
@@ -160,6 +165,7 @@ export class PresetStore {
   }
 
   private async persistAtomic(): Promise<void> {
+    if (this.disableDiskPersistence) return;
     const dir = path.dirname(this.filePath);
     await fs.mkdir(dir, { recursive: true });
     const tempPath = `${this.filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
@@ -177,6 +183,9 @@ export class PresetStore {
 
   async init(): Promise<void> {
     await this.enqueue(async () => {
+      if (this.disableDiskPersistence || this.hydratedFromMongo) {
+        return;
+      }
       try {
         const raw = await fs.readFile(this.filePath, 'utf8');
         const parsed = PresetsFileSchema.parse(JSON.parse(raw));
@@ -201,11 +210,19 @@ export class PresetStore {
    * Hydrates presets loaded from MongoDB into the in-memory lookup table.
    */
   hydrateFromRecords(records: StoredPreset[]): void {
+    this.hydratedFromMongo = true;
     for (const record of records) {
       const parsed = StoredPresetSchema.safeParse(record);
       if (parsed.success) {
         this.presets.set(parsed.data.code, parsed.data);
       }
+    }
+  }
+
+  upsertPresetRecord(record: StoredPreset): void {
+    const parsed = StoredPresetSchema.safeParse(record);
+    if (parsed.success) {
+      this.presets.set(parsed.data.code, parsed.data);
     }
   }
 

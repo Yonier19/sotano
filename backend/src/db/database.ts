@@ -1,32 +1,7 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import dotenv from 'dotenv';
 import mongoose from 'mongoose';
+import { loadBackendEnv } from './env.js';
 
-let envLoaded = false;
-
-/**
- * Loads `backend/.env` (and fallback `.env` in workspace root) using `dotenv`
- * without overriding variables already injected by Render or the host shell.
- */
-export function loadBackendEnv(): void {
-  if (envLoaded) return;
-  envLoaded = true;
-
-  const currentDir = path.dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    path.resolve(currentDir, '..', '..', '.env'), // backend/.env (works from both src/db and dist/db)
-    path.resolve(process.cwd(), '.env'),
-    path.resolve(process.cwd(), 'backend', '.env'),
-  ];
-
-  for (const envPath of candidates) {
-    if (fs.existsSync(envPath)) {
-      dotenv.config({ path: envPath, override: false });
-    }
-  }
-}
+export { loadBackendEnv };
 
 export interface DatabaseConnectOptions {
   /** Override URI (defaults to `process.env.MONGODB_URI`). */
@@ -88,14 +63,21 @@ export async function connectDatabase(
   if (!uri) {
     if (options.required) {
       const msg =
-        '[farmea-db] ERROR CRÍTICO: La variable de entorno MONGODB_URI no está definida. Configúrala antes de iniciar el servidor.';
+        '[farmea-db] ERROR CRÍTICO: La variable de entorno MONGODB_URI no está definida. Configúrala en backend/.env o en Render antes de iniciar el servidor (sin fallback silencioso a memoria/JSON).';
       console.error(msg);
       throw new Error(msg);
     }
     console.warn(
-      '[farmea-db] MONGODB_URI no está configurada; ejecutando con persistencia local en disco.',
+      '[farmea-db] MONGODB_URI no está configurada; ejecutando en modo local explícito.',
     );
     return null;
+  }
+
+  if (!/^mongodb(?:\+srv)?:\/\//i.test(uri)) {
+    const msg =
+      '[farmea-db] ERROR CRÍTICO: MONGODB_URI tiene un formato inválido (debe iniciar con mongodb:// o mongodb+srv://).';
+    console.error(msg);
+    throw new Error(msg);
   }
 
   if (client.connection.readyState === 1) {
@@ -130,8 +112,8 @@ export async function connectDatabase(
       maxPoolSize: 10,
     });
 
-    const dbName = connected.connection.name || 'farmea';
-    console.log(`✅ Conectado a MongoDB Atlas (BD: ${dbName})`);
+    const dbName = connected.connection.name;
+    console.log(`✅ Conectado a MongoDB Atlas (BD: ${dbName || 'farmea'})`);
     return connected;
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);

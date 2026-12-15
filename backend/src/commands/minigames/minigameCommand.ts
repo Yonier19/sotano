@@ -22,6 +22,7 @@ import {
   extractOfficialAnswerFromResult,
   findMatchingAnswerButton,
   findMinigameAnswer,
+  isIrrelevantSotanoMessage,
   isMinigameResultMessage,
   normalizeMinigameKey,
   parseSotanoMinigameMessage,
@@ -37,6 +38,9 @@ export const SOTANO_ANIME_COMMAND_ID = 'sotano-anime';
 
 export const DEFAULT_MINIGAME_INTERVAL_SEC = 300;
 export const DEFAULT_MINIGAME_ROUND_TIMEOUT_MS = 20_000;
+export const DEFAULT_MINIGAME_ANSWER_DELAY_MS = 1_000;
+export const DEFAULT_LAST_QUESTION_TTL_MS = 30_000;
+export const MIN_LAST_QUESTION_TTL_MS = 25_000;
 const NEKOTINA_BOT_ID = '429457053791158281';
 
 export const MINIGAME_COMMAND_ID_BY_TYPE: Record<MinigameType, string> = {
@@ -60,6 +64,7 @@ export interface MinigameHandleResult {
   learnedQuestion?: string;
   skippedReason?:
     | 'not-sotano-bot'
+    | 'irrelevant-sotano'
     | 'not-minigame'
     | 'result-message'
     | 'disabled'
@@ -169,6 +174,8 @@ export class MinigameAutoResponder extends EventEmitter {
   private readonly mongoPersistence?: MongoPersistenceService;
   private readonly geminiSolver: GeminiMinigameSolverFn;
   private readonly geminiTimeoutMs: number;
+  private readonly answerDelayMs: number;
+  private readonly lastQuestionTtlMs: number;
   private readonly answeredMessageKeys = new Set<string>();
   private readonly reportedUnknownKeys = new Set<string>();
   private readonly inFlightGeminiKeys = new Set<string>();
@@ -182,6 +189,10 @@ export class MinigameAutoResponder extends EventEmitter {
       mongoPersistence?: MongoPersistenceService;
       geminiSolver?: GeminiMinigameSolverFn;
       geminiTimeoutMs?: number;
+      /** Async delay in ms before sending a minigame answer so SótanoBot's collector is ready (default: 1000ms). */
+      answerDelayMs?: number;
+      /** Retention window in ms for `lastQuestionByChannel` (default: 30000ms, minimum 25000ms). */
+      lastQuestionTtlMs?: number;
     } = {},
   ) {
     super();
@@ -190,6 +201,11 @@ export class MinigameAutoResponder extends EventEmitter {
     this.mongoPersistence = options.mongoPersistence;
     this.geminiSolver = options.geminiSolver ?? solveMinigameWithGeminiDetailed;
     this.geminiTimeoutMs = options.geminiTimeoutMs ?? DEFAULT_GEMINI_TIMEOUT_MS;
+    this.answerDelayMs = Math.max(0, options.answerDelayMs ?? DEFAULT_MINIGAME_ANSWER_DELAY_MS);
+    this.lastQuestionTtlMs = Math.max(
+      MIN_LAST_QUESTION_TTL_MS,
+      options.lastQuestionTtlMs ?? DEFAULT_LAST_QUESTION_TTL_MS,
+    );
   }
 
   getPendingUnknownQuestions(): UnknownMinigameQuestionEvent[] {
@@ -198,9 +214,23 @@ export class MinigameAutoResponder extends EventEmitter {
     );
   }
 
+  private pruneExpiredChannelQuestions(now: number = Date.now()): void {
+    for (const [channelId, entry] of this.lastQuestionByChannel.entries()) {
+      if (now - entry.detectedAt > this.lastQuestionTtlMs) {
+        this.lastQuestionByChannel.delete(channelId);
+      }
+    }
+  }
+
   getLastQuestionForChannel(channelId: string): ActiveChannelQuestion | null {
+    const now = Date.now();
+    this.pruneExpiredChannelQuestions(now);
     const found = this.lastQuestionByChannel.get(channelId);
-    return found ? { ...found } : null;
+    if (!found || now - found.detectedAt > this.lastQuestionTtlMs) {
+      this.lastQuestionByChannel.delete(channelId);
+      return null;
+    }
+    return { ...found };
   }
 
   resolvePendingQuestion(params: {
@@ -261,7 +291,7 @@ export class MinigameAutoResponder extends EventEmitter {
     options: MinigameHandleOptions = {},
   ): Promise<MinigameHandleResult> {
     const activeChannelBotId = message.channelId
-      ? this.lastQuestionByChannel.get(message.channelId)?.botAuthorId
+      ? this.getLastQuestionForChannel(message.channelId)?.botAuthorId
       : undefined;
 
     if (!isFromSotanoBotOrAllowed(message, context, activeChannelBotId)) {
@@ -283,11 +313,22 @@ export class MinigameAutoResponder extends EventEmitter {
       };
     }
 
+    // Early silent filter: ignore economy / non-minigame SótanoBot messages
+    // (unless they carry an official `Era <respuesta>` result or are an exact minigame prompt)
+    if (isIrrelevantSotanoMessage(message)) {
+      return {
+        detected: false,
+        type: null,
+        answered: false,
+        skippedReason: 'irrelevant-sotano',
+      };
+    }
+
     if (isMinigameResultMessage(rawText)) {
       const officialAnswer = extractOfficialAnswerFromResult(rawText);
       const lastQuestion = message.channelId
-        ? this.lastQuestionByChannel.get(message.channelId)
-        : undefined;
+        ? this.getLastQuestionForChannel(message.channelId)
+        : null;
 
       if (officialAnswer && lastQuestion) {
         const passiveDedupKey = `passive:${message.channelId}:${message.id || officialAnswer.toLowerCase()}`;
@@ -314,12 +355,12 @@ export class MinigameAutoResponder extends EventEmitter {
               lastQuestion.question,
               officialAnswer,
               undefined,
-              'manual',
+              'auto-learned',
             );
           } catch (err) {
             context.diagnosticEngine?.recordError(
               `minigames:${lastQuestion.category}`,
-              'Error en auto-aprendizaje pasivo hacia MongoDB',
+              'Error en auto-aprendizaje automático hacia MongoDB',
               err instanceof Error ? err.message : String(err),
               { accountId: context.account.id },
             );
@@ -331,12 +372,13 @@ export class MinigameAutoResponder extends EventEmitter {
           });
 
           context.logger.success(
-            `🧠 Auto-aprendizaje pasivo [${lastQuestion.category}]: "${lastQuestion.question}" -> "${officialAnswer}"`,
+            `🧠 Aprendido automáticamente [${lastQuestion.category}]: "${officialAnswer}"`,
             {
               minigameType: lastQuestion.category,
               question: lastQuestion.question,
               answer: officialAnswer,
               channelId: message.channelId,
+              source: 'auto-learned',
               passive: true,
             },
           );
@@ -361,9 +403,10 @@ export class MinigameAutoResponder extends EventEmitter {
     }
 
     const parsedExact = parseSotanoMinigameMessage(message);
-    const detectedType = options.expectedType ?? parsedExact?.category ?? detectMinigameType(message);
-    const match = findMinigameAnswer(message, detectedType, this.getActiveDictionary());
-    const effectiveType = match?.type ?? detectedType;
+    const detectedFromMessage = parsedExact?.category ?? detectMinigameType(message);
+    const preferredType = detectedFromMessage ?? options.expectedType ?? null;
+    const match = findMinigameAnswer(message, preferredType, this.getActiveDictionary());
+    const effectiveType = match?.type ?? detectedFromMessage;
 
     if (!effectiveType) {
       return {
@@ -407,6 +450,32 @@ export class MinigameAutoResponder extends EventEmitter {
       };
     }
 
+    // 1. When MongoDB Atlas is active, check `MinigameEntry` directly first by normalizedQuestion
+    // so manual edits, bulk imports, or auto-learned updates from web/other instances apply immediately.
+    if (this.mongoPersistence?.isActive() && !this.customDictionary) {
+      try {
+        const dbEntry = await this.mongoPersistence.findMinigameEntry(effectiveType, compactQuestion);
+        if (dbEntry?.answer) {
+          this.rememberBounded(this.answeredMessageKeys, dedupKey);
+          await this.dictionaryStore
+            .upsertEntry(effectiveType, dbEntry.question, dbEntry.answer)
+            .catch(() => undefined);
+          return this.deliverAnswer({
+            type: effectiveType,
+            answer: dbEntry.answer,
+            matchedKey: dbEntry.question,
+            matchMode: 'mongodb',
+            answerSource: 'mongodb',
+            eventType,
+            message,
+            context,
+          });
+        }
+      } catch {
+        // Non-fatal: fall through to hot cache / Gemini fallback
+      }
+    }
+
     if (match) {
       this.rememberBounded(this.answeredMessageKeys, dedupKey);
       return this.deliverAnswer({
@@ -421,20 +490,13 @@ export class MinigameAutoResponder extends EventEmitter {
       });
     }
 
-    // 1b. Direct MongoDB lookup in case another instance or seed populated MinigameEntry
-    if (this.mongoPersistence?.isActive()) {
+    // 1b. Direct MongoDB lookup fallback when customDictionary was provided
+    if (this.mongoPersistence?.isActive() && this.customDictionary) {
       try {
         const dbEntry = await this.mongoPersistence.findMinigameEntry(effectiveType, compactQuestion);
         if (dbEntry?.answer) {
           this.rememberBounded(this.answeredMessageKeys, dedupKey);
-          // Warm hot cache for zero-latency subsequent lookups
-          if (this.customDictionary) {
-            this.customDictionary[effectiveType][dbEntry.question] = dbEntry.answer;
-          } else {
-            await this.dictionaryStore
-              .upsertEntry(effectiveType, dbEntry.question, dbEntry.answer)
-              .catch(() => undefined);
-          }
+          this.customDictionary[effectiveType][dbEntry.question] = dbEntry.answer;
           return this.deliverAnswer({
             type: effectiveType,
             answer: dbEntry.answer,
@@ -466,7 +528,7 @@ export class MinigameAutoResponder extends EventEmitter {
 
     this.inFlightGeminiKeys.add(geminiLockKey);
     try {
-        const enabledButtons = context.interactionHelper.findEnabledButtons(message);
+      const enabledButtons = context.interactionHelper.findEnabledButtons(message);
         const buttonOptions = enabledButtons
           .map((b) => b.label?.trim() ?? '')
           .filter((label) => label.length > 0);
@@ -646,6 +708,12 @@ export class MinigameAutoResponder extends EventEmitter {
   }): Promise<MinigameHandleResult> {
     const { type, answer, matchedKey, matchMode, answerSource, eventType, message, context } =
       params;
+    // Always wait asynchronously (default 1000ms) before sending any minigame answer
+    // so SótanoBot has already opened its message collector, without blocking the 5s command loop.
+    if (this.answerDelayMs > 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, this.answerDelayMs));
+    }
+
     const enabledButtons = context.interactionHelper.findEnabledButtons(message);
 
     if (enabledButtons.length > 0) {
@@ -691,12 +759,13 @@ export class MinigameAutoResponder extends EventEmitter {
     }
 
     context.logger.success(
-      `[minigames:${type}] Coincidencia (${matchMode}, ${eventType}) -> respondiendo "${answer}" inmediatamente por chat.`,
+      `[minigames:${type}] Coincidencia (${matchMode}, ${eventType}) -> respondiendo "${answer}" tras ${this.answerDelayMs}ms por chat.`,
       {
         minigameType: type,
         matchedKey,
         answer,
         answerSource,
+        answerDelayMs: this.answerDelayMs,
         messageId: message.id,
       },
     );
@@ -812,6 +881,7 @@ abstract class BaseSotanoMinigameCommandModule extends BaseCommandModule {
       ) => {
         if (settled) return;
         if (incoming.channelId !== context.channelId) return;
+        if (isIrrelevantSotanoMessage(incoming)) return;
 
         if (parseSotanoMinigameMessage(incoming) === null) {
           const cooldownSec = context.interactionHelper.detectCooldownSec(incoming);

@@ -4,6 +4,13 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { BotMessage, DiscordButtonComponent } from '../../core/interactionHelper.js';
+import {
+  extractOfficialAnswerFromResult,
+  isIrrelevantSotanoText,
+  stripSotanoMarkdown,
+} from './sotanoMessageFilter.js';
+
+export { extractOfficialAnswerFromResult, isIrrelevantSotanoText };
 
 export type MinigameType = 'trivia' | 'emoji' | 'pelicula' | 'anime';
 
@@ -25,7 +32,7 @@ export interface MinigameSeedEntry {
 }
 
 /**
- * Semilla inicial oficial de 12 respuestas reales de SótanoBot,
+ * Semilla inicial oficial de 25 respuestas reales de SótanoBot (12 originales + 13 trivia),
  * precargada en MongoDB (`MinigameEntry`) al iniciar sin duplicar registros existentes.
  */
 export const INITIAL_MINIGAME_SEED: readonly MinigameSeedEntry[] = [
@@ -77,6 +84,71 @@ export const INITIAL_MINIGAME_SEED: readonly MinigameSeedEntry[] = [
     category: 'trivia',
     question: '¿Cuál es el mamífero más grande del planeta?',
     answer: 'Ballena',
+  },
+  {
+    category: 'trivia',
+    question: '¿Quién es el autor de La Odisea?',
+    answer: 'Homero',
+  },
+  {
+    category: 'trivia',
+    question: '¿Quién descubrió la penicilina?',
+    answer: 'Alexander Fleming',
+  },
+  {
+    category: 'trivia',
+    question: '¿Cuál es el planeta más grande del sistema solar?',
+    answer: 'Júpiter',
+  },
+  {
+    category: 'trivia',
+    question: '¿Cuál es el elemento químico cuyo símbolo es Au?',
+    answer: 'Oro',
+  },
+  {
+    category: 'trivia',
+    question: '¿Cómo se llama el proceso por el que las plantas fabrican su alimento?',
+    answer: 'Fotosíntesis',
+  },
+  {
+    category: 'trivia',
+    question: '¿Cuántos corazones tiene un pulpo?',
+    answer: '3',
+  },
+  {
+    category: 'trivia',
+    question: '¿Cuál es el país más grande del mundo en superficie?',
+    answer: 'Rusia',
+  },
+  {
+    category: 'trivia',
+    question: '¿Cuál es el metal líquido a temperatura ambiente?',
+    answer: 'Mercurio',
+  },
+  {
+    category: 'trivia',
+    question: '¿Cuántos huesos tiene el cuerpo humano adulto?',
+    answer: '206',
+  },
+  {
+    category: 'trivia',
+    question: '¿Quién pintó el Guernica?',
+    answer: 'Pablo Picasso',
+  },
+  {
+    category: 'trivia',
+    question: '¿Qué planeta es conocido como el planeta rojo?',
+    answer: 'Marte',
+  },
+  {
+    category: 'trivia',
+    question: '¿Cuántos lados tiene un heptágono?',
+    answer: '7',
+  },
+  {
+    category: 'trivia',
+    question: '¿Cuál es el elemento químico con símbolo Fe?',
+    answer: 'Hierro',
   },
   {
     category: 'emoji',
@@ -166,11 +238,19 @@ export function loadMinigameDictionarySync(
  */
 export class MinigameDictionaryStore {
   public readonly filePath: string;
+  private readonly disableDiskPersistence: boolean;
   private dictionary: MinigameDictionary;
   private writeQueue: Promise<void> = Promise.resolve();
 
-  constructor(options: { filePath?: string; initialDictionary?: MinigameDictionary } = {}) {
+  constructor(
+    options: {
+      filePath?: string;
+      initialDictionary?: MinigameDictionary;
+      disableDiskPersistence?: boolean;
+    } = {},
+  ) {
     this.filePath = options.filePath ?? resolveDefaultMinigameAnswersPath();
+    this.disableDiskPersistence = options.disableDiskPersistence ?? false;
     this.dictionary = options.initialDictionary
       ? sanitizeDictionary(options.initialDictionary)
       : loadMinigameDictionarySync(this.filePath);
@@ -186,6 +266,7 @@ export class MinigameDictionaryStore {
   }
 
   private async persistAtomic(): Promise<void> {
+    if (this.disableDiskPersistence) return;
     const dir = path.dirname(this.filePath);
     await fs.mkdir(dir, { recursive: true });
     const tempPath = `${this.filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
@@ -278,7 +359,7 @@ export const defaultMinigameDictionaryStore = new MinigameDictionaryStore();
 export const MINIGAME_ANSWERS: MinigameDictionary = defaultMinigameDictionaryStore.getLiveRef();
 
 export function stripMinigameMarkdown(text: string): string {
-  return text.replace(/[*_`~>|]/g, '');
+  return stripSotanoMarkdown(text);
 }
 
 /**
@@ -337,29 +418,33 @@ export function extractMinigameRawText(message: BotMessage | null | undefined): 
 }
 
 /**
- * Extracts the official answer from a SótanoBot result message matching `Era <respuesta>.`
- * or `Era <respuesta> (+...)`, e.g.:
- * - `❌ Incorrecto. Era Leonardo Da Vinci.` -> `Leonardo Da Vinci`
- * - `❌ Fallaste. Era Hunter X Hunter.` -> `Hunter X Hunter`
- * - `⏰ Tiempo agotado. Era Cowboy Bebop.` -> `Cowboy Bebop`
- * - `🎉 ¡Excelente ...! Era Jurassic Park (+5,211 Sotcoins).` -> `Jurassic Park`
+ * Returns `true` when a SótanoBot message is an irrelevant economy/other command response
+ * (e.g. `trabajaste en EL SÓTANO`, `Cofre Misterioso`, `Guardaste`, `Retiraste`,
+ * `Finanzas de`, `Sacaste`, `recompensa diaria`, `¡Correcto` without `Era ...`,
+ * or `Sotcoins` without `Era ...`) that must be silently ignored by the minigame listener,
+ * `DiagnosticEngine`, and `LiveLogStore`.
  */
-export function extractOfficialAnswerFromResult(rawText: string): string | null {
-  if (!rawText || !rawText.trim()) return null;
-  const clean = stripMinigameMarkdown(rawText);
-  const match = clean.match(/\b(?:la\s+respuesta\s+)?era\s+([^\r\n]+)/i);
-  if (!match?.[1]) return null;
+export function isIrrelevantSotanoMessage(message: BotMessage | null | undefined): boolean {
+  if (!message) return false;
+  const raw = extractMinigameRawText(message);
+  if (!raw) return false;
 
-  let extracted = match[1].trim();
-  // Strip trailing coin reward suffix e.g. "(+5,211 Sotcoins)." or "(+100 monedas)"
-  extracted = extracted.replace(/\s*\(\+[^)]*\)\s*[.!¡]*\s*$/i, '');
-  // Strip trailing period / exclamation marks
-  extracted = extracted.replace(/[.!¡]+\s*$/g, '');
-  // Strip surrounding quotes if any
-  extracted = extracted.replace(/^["'«»]+|["'«»]+$/g, '').replace(/\s+/g, ' ').trim();
+  if (extractOfficialAnswerFromResult(raw) !== null) {
+    return false;
+  }
 
-  if (!extracted || extracted.length > 120) return null;
-  return extracted;
+  if (parseSotanoMinigameMessage(message) !== null) {
+    return false;
+  }
+
+  const embedTitlesNorm = normalizeMinigameText(
+    (message.embeds ?? []).map((e) => e.title ?? '').join(' '),
+  );
+  const hasMinigamePromptTitle = /\b(trivia|emojis?|peliculas?|animes?|adivina)\b/i.test(
+    embedTitlesNorm,
+  );
+
+  return isIrrelevantSotanoText(raw, { isMinigamePrompt: hasMinigamePromptTitle });
 }
 
 /**
@@ -477,6 +562,10 @@ export function detectMinigameType(message: BotMessage | null | undefined): Mini
   const parsedExact = parseSotanoMinigameMessage(message);
   if (parsedExact) {
     return parsedExact.category;
+  }
+
+  if (isIrrelevantSotanoMessage(message)) {
+    return null;
   }
 
   const titles = (message.embeds ?? [])

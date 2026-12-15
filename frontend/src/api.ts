@@ -3,8 +3,10 @@ import type {
   AccountProfile,
   AdminOverviewResponse,
   AdminReportResponse,
+  AdminUsersResponse,
   AuthMeResponse,
   AuthSessionResponse,
+  AuthUser,
   AutoRepairConfig,
   BotCommand,
   CasinoConfig,
@@ -24,6 +26,7 @@ import type {
   SotanoEconomyConfig,
   StateEnvelope,
   ToggleBotResponse,
+  UserRole,
 } from './types';
 
 const AUTH_TOKEN_STORAGE_KEY = 'sotano_jwt_token';
@@ -45,6 +48,23 @@ export function setStoredAuthToken(token: string | null): void {
     }
   } catch {
     // Ignore storage errors in restricted environments
+  }
+}
+
+/**
+ * Completely clears all persisted client session keys (`localStorage` and `sessionStorage`)
+ * on logout or account switch so no previous user's data ever remains visible.
+ */
+export function clearAllClientSessionStorage(): void {
+  try {
+    window.localStorage.clear();
+  } catch {
+    setStoredAuthToken(null);
+  }
+  try {
+    window.sessionStorage.clear();
+  } catch {
+    // Ignore restricted sessionStorage
   }
 }
 
@@ -327,7 +347,16 @@ export const sotanoApi = {
       body: JSON.stringify(payload),
     }),
 
-  // --- Admin Monitoring & Documentation ---
+  // --- Admin Monitoring, Role Management & Documentation ---
+  getAdminUsers: () => requestJson<AdminUsersResponse>('/api/admin/users'),
+  updateAdminUserRole: (userId: string, role: UserRole) =>
+    requestJson<{ ok: boolean; user: AuthUser }>(
+      `/api/admin/users/${encodeURIComponent(userId)}/role`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ role }),
+      },
+    ),
   getAdminOverview: () => requestJson<AdminOverviewResponse>('/api/admin/overview'),
   getAdminReport: () => requestJson<AdminReportResponse>('/api/admin/report'),
 };

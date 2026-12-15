@@ -8,6 +8,9 @@ import {
   FileText,
   RefreshCw,
   Shield,
+  ShieldCheck,
+  Terminal,
+  UserCog,
   Users,
   XCircle,
 } from 'lucide-react';
@@ -16,7 +19,7 @@ import { sotanoApi } from '../api';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
-import type { AdminOverviewResponse } from '../types';
+import type { AdminOverviewResponse, UserRole } from '../types';
 
 function formatTs(ts: number | string | null | undefined): string {
   if (!ts) return '—';
@@ -43,10 +46,11 @@ function downloadBlob(content: string, filename: string, mime: string): void {
   URL.revokeObjectURL(url);
 }
 
-export function AdminPage() {
+export function AdminPage({ currentUserId }: { currentUserId?: string }) {
   const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
+  const [updatingRoleUserId, setUpdatingRoleUserId] = useState<string | null>(null);
 
   const loadOverview = useCallback(async () => {
     setLoading(true);
@@ -59,6 +63,20 @@ export function AdminPage() {
       setLoading(false);
     }
   }, []);
+
+  const handleToggleUserRole = async (userId: string, username: string, currentRole: UserRole) => {
+    const nextRole: UserRole = currentRole === 'admin' ? 'user' : 'admin';
+    setUpdatingRoleUserId(userId);
+    try {
+      await sotanoApi.updateAdminUserRole(userId, nextRole);
+      toast.success(`Rol de "${username}" actualizado a ${nextRole.toUpperCase()}`);
+      await loadOverview();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Error actualizando rol del usuario');
+    } finally {
+      setUpdatingRoleUserId(null);
+    }
+  };
 
   useEffect(() => {
     void loadOverview();
@@ -221,54 +239,89 @@ export function AdminPage() {
                   <th className="py-2 pr-4">Rol</th>
                   <th className="py-2 pr-4">Cuentas Discord</th>
                   <th className="py-2 pr-4">Estado del Gateway</th>
-                  <th className="py-2">Última actividad</th>
+                  <th className="py-2 pr-4">Última actividad</th>
+                  <th className="py-2 text-right">Permisos</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/5">
-                {(overview?.users ?? []).map((u) => (
-                  <tr key={u.id} className="hover:bg-white/[0.02]">
-                    <td className="py-2.5 pr-4 font-medium text-zinc-100">
-                      {u.username}
-                      {u.email && (
-                        <span className="block text-[10px] text-zinc-500">{u.email}</span>
-                      )}
-                    </td>
-                    <td className="py-2.5 pr-4">
-                      <Badge tone={u.role === 'admin' ? 'accent' : 'neutral'}>{u.role}</Badge>
-                    </td>
-                    <td className="py-2.5 pr-4 font-mono tabular-nums text-zinc-300">
-                      {u.activeDiscordAccounts} / {u.totalDiscordAccounts}
-                    </td>
-                    <td className="py-2.5 pr-4">
-                      {u.gatewayStates.length === 0 ? (
-                        <span className="text-zinc-500">Sin cuentas</span>
-                      ) : (
-                        <div className="flex flex-wrap gap-1">
-                          {u.gatewayStates.map((gw) => (
-                            <Badge
-                              key={gw.accountId}
-                              tone={
-                                gw.pausedByCaptcha
-                                  ? 'danger'
-                                  : gw.connectionState === 'CONNECTED'
-                                    ? 'success'
-                                    : gw.connectionState === 'CONNECTING'
-                                      ? 'warning'
-                                      : 'neutral'
-                              }
-                              className="font-mono text-[10px]"
-                            >
-                              {gw.alias}: {gw.pausedByCaptcha ? 'CAPTCHA' : gw.connectionState}
-                            </Badge>
-                          ))}
-                        </div>
-                      )}
-                    </td>
-                    <td className="py-2.5 font-mono text-[11px] tabular-nums text-zinc-400">
-                      {formatTs(u.lastActivityAt)}
-                    </td>
-                  </tr>
-                ))}
+                {(overview?.users ?? []).map((u) => {
+                  const isSelf = Boolean(currentUserId && u.id === currentUserId);
+                  return (
+                    <tr key={u.id} className="hover:bg-white/[0.02]">
+                      <td className="py-2.5 pr-4 font-medium text-[#F4F0FF]">
+                        <span className="inline-flex items-center gap-1.5">
+                          {u.username}
+                          {isSelf && (
+                            <span className="rounded bg-[#00F5D4]/15 px-1.5 py-0.5 font-mono text-[9px] text-[#00F5D4]">
+                              TÚ
+                            </span>
+                          )}
+                        </span>
+                        {u.email && (
+                          <span className="block text-[10px] text-[#A699C9]/75">{u.email}</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 pr-4">
+                        <Badge tone={u.role === 'admin' ? 'accent' : 'neutral'}>{u.role}</Badge>
+                      </td>
+                      <td className="py-2.5 pr-4 font-mono tabular-nums text-[#D6CCF2]">
+                        {u.activeDiscordAccounts} / {u.totalDiscordAccounts}
+                      </td>
+                      <td className="py-2.5 pr-4">
+                        {u.gatewayStates.length === 0 ? (
+                          <span className="text-[#8778B0]">Sin cuentas</span>
+                        ) : (
+                          <div className="flex flex-wrap gap-1">
+                            {u.gatewayStates.map((gw) => (
+                              <Badge
+                                key={gw.accountId}
+                                tone={
+                                  gw.pausedByCaptcha
+                                    ? 'danger'
+                                    : gw.connectionState === 'CONNECTED'
+                                      ? 'success'
+                                      : gw.connectionState === 'CONNECTING'
+                                        ? 'warning'
+                                        : 'neutral'
+                                }
+                                className="font-mono text-[10px]"
+                              >
+                                {gw.alias}: {gw.pausedByCaptcha ? 'CAPTCHA' : gw.connectionState}
+                              </Badge>
+                            ))}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-2.5 pr-4 font-mono text-[11px] tabular-nums text-[#A699C9]">
+                        {formatTs(u.lastActivityAt)}
+                      </td>
+                      <td className="py-2.5 text-right">
+                        <Button
+                          variant={u.role === 'admin' ? 'outline' : 'secondary'}
+                          size="sm"
+                          disabled={
+                            updatingRoleUserId === u.id || (isSelf && u.role === 'admin')
+                          }
+                          title={
+                            isSelf && u.role === 'admin'
+                              ? 'No puedes quitarte tus propios permisos de administrador'
+                              : u.role === 'admin'
+                                ? 'Cambiar rol a usuario normal'
+                                : 'Promover a administrador'
+                          }
+                          onClick={() => void handleToggleUserRole(u.id, u.username, u.role)}
+                        >
+                          {u.role === 'admin' ? (
+                            <ShieldCheck className="h-3.5 w-3.5 text-[#FF477E]" />
+                          ) : (
+                            <UserCog className="h-3.5 w-3.5 text-[#00F5D4]" />
+                          )}
+                          <span>{u.role === 'admin' ? 'Pasar a User' : 'Hacer Admin'}</span>
+                        </Button>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -352,6 +405,44 @@ export function AdminPage() {
               </tbody>
             </table>
           </div>
+        </CardContent>
+      </Card>
+      {/* Recent Global Activity */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-sm text-[#F4F0FF]">
+            <Terminal className="h-4 w-4 text-[#00F5D4]" />
+            Actividad reciente global
+          </CardTitle>
+          <CardDescription>
+            Últimos eventos del motor, sesiones y acciones administrativas (sin exponer credenciales).
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          {(overview?.recentActivity ?? []).length === 0 ? (
+            <p className="py-4 text-center text-xs text-[#8778B0]">
+              Sin actividad reciente registrada en el servidor.
+            </p>
+          ) : (
+            <div className="max-h-56 space-y-1.5 overflow-y-auto pr-1 font-mono text-[11px]">
+              {(overview?.recentActivity ?? []).slice().reverse().map((item) => (
+                <div
+                  key={item.id}
+                  className="flex items-start justify-between gap-3 rounded-lg border border-white/5 bg-[#0F0C1B]/80 px-2.5 py-1.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <span className="mr-2 rounded bg-[#1A162B] px-1.5 py-0.5 text-[10px] text-[#00F5D4]">
+                      {item.source}
+                    </span>
+                    <span className="text-[#F4F0FF]/90">{item.message}</span>
+                  </div>
+                  <span className="shrink-0 text-[10px] tabular-nums text-[#8778B0]">
+                    {formatTs(item.timestamp)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
         </CardContent>
       </Card>
     </div>

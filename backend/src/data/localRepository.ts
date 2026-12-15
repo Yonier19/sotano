@@ -18,6 +18,8 @@ export interface LocalRepositoryOptions {
   configFilePath?: string;
   /** SecretStore implementation for encrypted token and secret storage. */
   secretStore: SecretStore;
+  /** When true (MongoDB Atlas mode), never read or write local JSON files on disk. */
+  disableDiskPersistence?: boolean;
 }
 
 function isNodeErrorWithCode(err: unknown, code: string): boolean {
@@ -32,6 +34,7 @@ function isNodeErrorWithCode(err: unknown, code: string): boolean {
 export class LocalRepository {
   public readonly configFilePath: string;
   private readonly secretStore: SecretStore;
+  private readonly disableDiskPersistence: boolean;
   private _currentState: AppState = createDefaultAppState();
   private writeQueue: Promise<void> = Promise.resolve();
 
@@ -39,6 +42,7 @@ export class LocalRepository {
     this.configFilePath =
       options.configFilePath ?? path.resolve(process.cwd(), 'data', 'state.json');
     this.secretStore = options.secretStore;
+    this.disableDiskPersistence = options.disableDiskPersistence ?? false;
   }
 
   /**
@@ -67,6 +71,7 @@ export class LocalRepository {
   }
 
   private async writeStateAtomic(state: AppState): Promise<void> {
+    if (this.disableDiskPersistence) return;
     const dir = path.dirname(this.configFilePath);
     await fs.mkdir(dir, { recursive: true });
 
@@ -82,6 +87,9 @@ export class LocalRepository {
    */
   async init(): Promise<AppState> {
     return this.enqueue(async () => {
+      if (this.disableDiskPersistence) {
+        return structuredClone(this._currentState);
+      }
       try {
         const raw = await fs.readFile(this.configFilePath, 'utf8');
         const parsed = AppStateSchema.parse(JSON.parse(raw));

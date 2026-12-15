@@ -30,6 +30,8 @@ const UserSchema = new Schema<IUser>(
       type: String,
       required: true,
       unique: true,
+      minlength: 3,
+      maxlength: 32,
       trim: true,
     },
     usernameLower: {
@@ -43,6 +45,9 @@ const UserSchema = new Schema<IUser>(
     email: {
       type: String,
       trim: true,
+      lowercase: true,
+      unique: true,
+      sparse: true,
       default: undefined,
     },
     passwordHash: {

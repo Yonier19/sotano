@@ -740,6 +740,12 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
     expect(rResult.learnedAnswer).toBe('Hunter X Hunter');
     expect(entries).toHaveLength(1);
     expect(entries[0]!.answer).toBe('Hunter X Hunter');
+    expect(entries[0]!.source).toBe('auto-learned');
+    expect(
+      liveLogs
+        .getLogs()
+        .some((l) => l.message.includes('🧠 Aprendido automáticamente [anime]: "Hunter X Hunter"')),
+    ).toBe(true);
 
     // 3) Next time the same question arrives -> responds "Hunter X Hunter" from cache/MongoDB WITHOUT calling Gemini!
     const repeatAnimeQuestion: BotMessage = {
@@ -753,7 +759,7 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
     expect(sentMessages).toEqual(['Naruto', 'Hunter X Hunter']);
   });
 
-  it('5) preloads all 12 official seed entries into MongoDB on startup without duplicating existing documents', async () => {
+  it('5) preloads all 25 official seed entries (12 original + 13 trivia) into MongoDB on startup without duplicating existing documents', async () => {
     const { entries, models } = createMinigameMongoMock();
     const mongoPersistence = new MongoPersistenceService({ enabled: true, models });
 
@@ -776,9 +782,9 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
     });
     const schedule = new ScheduleStateStore();
 
-    expect(INITIAL_MINIGAME_SEED).toHaveLength(12);
+    expect(INITIAL_MINIGAME_SEED).toHaveLength(25);
 
-    // Boot #1 -> inserts all 12 seed entries
+    // Boot #1 -> inserts all 25 seed entries
     const boot1 = await mongoPersistence.hydrateAll({
       repository: repo,
       userAuthStore,
@@ -789,13 +795,15 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
     });
     await mongoPersistence.flush();
 
-    expect(boot1.minigamesLoaded).toBe(12);
-    expect(entries).toHaveLength(12);
+    expect(boot1.minigamesLoaded).toBe(25);
+    expect(entries).toHaveLength(25);
     expect(dictStore.getCategory('pelicula')[INITIAL_MINIGAME_SEED[0]!.question]).toBe('Avatar');
+    expect(dictStore.getCategory('trivia')['¿Quién es el autor de La Odisea?']).toBe('Homero');
+    expect(dictStore.getCategory('trivia')['¿Quién pintó el Guernica?']).toBe('Pablo Picasso');
     expect(dictStore.getCategory('emoji')['🦖 🏝️ 🧬 🚙']).toBe('Jurassic Park');
     expect(dictStore.getCategory('emoji')['🏐 🐦‍⬛ 🧡 🤾‍♂️']).toBe('Haikyuu');
 
-    // Boot #2 -> must NOT create duplicates (still exactly 12 entries!)
+    // Boot #2 -> must NOT create duplicates (still exactly 25 entries!)
     const boot2 = await mongoPersistence.hydrateAll({
       repository: repo,
       userAuthStore,
@@ -806,8 +814,8 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
     });
     await mongoPersistence.flush();
 
-    expect(boot2.minigamesLoaded).toBe(12);
-    expect(entries).toHaveLength(12);
+    expect(boot2.minigamesLoaded).toBe(25);
+    expect(entries).toHaveLength(25);
   });
 
   it('6) E2E through DiscordAccountEngine: answers plain-text SótanoBot trivia "🌍 Trivia de Cultura General\\nPregunta: ¿Quién pintó La última cena?" instantaneously via REST without 5s wait or typing delay, and solves+caches unknown question with Gemini without race conditions', async () => {
@@ -935,8 +943,9 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
     });
     const seedLatencyMs = Date.now() - t0;
 
-    // Must answer immediately (< 1s, proving zero 5s dispatcher wait AND zero /typing delay!)
-    expect(seedLatencyMs).toBeLessThan(1_000);
+    // Must wait the intentional 1000ms collector delay, while still bypassing the 5s dispatcher wait AND 5s /typing delay!
+    expect(seedLatencyMs).toBeGreaterThanOrEqual(950);
+    expect(seedLatencyMs).toBeLessThan(2_500);
     const messagePosts = postedPayloads.filter((p) => p.url.endsWith('/messages'));
     expect(messagePosts.map((p) => p.content)).toEqual(['Leonardo Da Vinci']);
     expect(postedPayloads.some((p) => p.url.endsWith('/typing'))).toBe(false);
@@ -965,12 +974,13 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
     await mongoPersistence.flush();
     const geminiLatencyMs = Date.now() - t1;
 
-    expect(geminiLatencyMs).toBeLessThan(1_000);
+    expect(geminiLatencyMs).toBeGreaterThanOrEqual(950);
+    expect(geminiLatencyMs).toBeLessThan(2_500);
     expect(geminiMock).toHaveBeenCalledTimes(1);
     expect(unknownEvents).toHaveLength(0);
 
     const allMessagePosts = postedPayloads.filter((p) => p.url.endsWith('/messages'));
     expect(allMessagePosts.map((p) => p.content)).toEqual(['Leonardo Da Vinci', 'Mercurio']);
     expect(entries.some((e) => e.answer === 'Mercurio' && e.source === 'gemini')).toBe(true);
-  });
+  }, 10_000);
 });

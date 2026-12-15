@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { isIrrelevantSotanoMessage } from '../commands/minigames/minigame-answers.js';
 import type { CommandContext } from '../core/commandContext.js';
 import type { BotMessage, DiscordButtonComponent } from '../core/interactionHelper.js';
 import type { MissionManager, MissionParseResult, ParsedMissionItem } from '../core/managers.js';
@@ -328,6 +329,11 @@ export class NetworkMissionManager extends EventEmitter implements MissionManage
       );
       this.emit('captcha', alert);
       return { captchaDetected: true, unhandledCustomIds: [] };
+    }
+
+    // Silently ignore irrelevant SótanoBot economy/other messages so their buttons never emit UNHANDLED
+    if (isIrrelevantSotanoMessage(message)) {
+      return { captchaDetected: false, unhandledCustomIds: [] };
     }
 
     const buttons: DiscordButtonComponent[] = context.interactionHelper.extractButtons(message);

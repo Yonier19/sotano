@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { AppStateSchema, createDefaultAppState, type AppState } from './models.js';
 import type { SecretStore } from './secureStorage.js';
@@ -66,6 +67,8 @@ export interface UserAuthStoreOptions {
   jwtSecret?: string;
   jwtTtlSec?: number;
   adminUsername?: string;
+  /** When true (MongoDB Atlas mode), never read or write local `users.json` on disk. */
+  disableDiskPersistence?: boolean;
 }
 
 function base64UrlEncode(input: string | Buffer): string {
@@ -155,13 +158,26 @@ export function verifyJwt(
   }
 }
 
+const BCRYPT_SALT_ROUNDS = process.env.VITEST ? 4 : 10;
+
+export function isBcryptHash(hash: string): boolean {
+  return /^\$2[aby]\$\d{2}\$/.test(hash);
+}
+
 export function hashPassword(password: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `scrypt$${salt}$${derived}`;
+  return bcrypt.hashSync(password, BCRYPT_SALT_ROUNDS);
 }
 
 export function verifyPassword(password: string, storedHash: string): boolean {
+  if (!storedHash) return false;
+  if (isBcryptHash(storedHash)) {
+    try {
+      return bcrypt.compareSync(password, storedHash);
+    } catch {
+      return false;
+    }
+  }
+  // Legacy scrypt$ hash compatibility
   const parts = storedHash.split('$');
   if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
   const [, salt, expectedHex] = parts;
@@ -198,6 +214,8 @@ export class UserAuthStore {
   private readonly explicitJwtSecret?: string;
   private readonly jwtTtlSec: number;
   private readonly adminUsername?: string;
+  private readonly disableDiskPersistence: boolean;
+  private hydratedFromMongo = false;
   private resolvedJwtSecret: string | null = null;
   private users = new Map<string, StoredUserRecord>();
   private writeQueue: Promise<void> = Promise.resolve();
@@ -208,6 +226,7 @@ export class UserAuthStore {
     this.explicitJwtSecret = options.jwtSecret;
     this.jwtTtlSec = options.jwtTtlSec ?? DEFAULT_JWT_TTL_SEC;
     this.adminUsername = options.adminUsername;
+    this.disableDiskPersistence = options.disableDiskPersistence ?? false;
   }
 
   private getConfiguredAdminUsername(): string {
@@ -248,6 +267,7 @@ export class UserAuthStore {
   }
 
   private async persistAtomic(): Promise<void> {
+    if (this.disableDiskPersistence) return;
     const dir = path.dirname(this.filePath);
     await fs.mkdir(dir, { recursive: true });
     const tempPath = `${this.filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
@@ -261,6 +281,9 @@ export class UserAuthStore {
 
   async init(): Promise<void> {
     await this.enqueue(async () => {
+      if (this.disableDiskPersistence || this.hydratedFromMongo) {
+        return;
+      }
       try {
         const raw = await fs.readFile(this.filePath, 'utf8');
         const parsed = UsersFileSchema.parse(JSON.parse(raw));
@@ -353,9 +376,13 @@ export class UserAuthStore {
 
     return this.enqueue(async () => {
       const lower = cleanUsername.toLowerCase();
+      const lowerEmail = cleanEmail?.toLowerCase();
       for (const existing of this.users.values()) {
         if (existing.username.toLowerCase() === lower) {
           throw new Error(`El usuario "${cleanUsername}" ya está registrado`);
+        }
+        if (lowerEmail && existing.email && existing.email.toLowerCase() === lowerEmail) {
+          throw new Error(`El correo "${cleanEmail}" ya está registrado`);
         }
       }
 
@@ -436,11 +463,75 @@ export class UserAuthStore {
     };
   }
 
-  async verifyToken(token: string): Promise<PublicUserProfile | null> {
+  async verifyTokenPayload(token: string): Promise<JwtPayload | null> {
     const secret = await this.getJwtSecret();
-    const payload = verifyJwt(token, secret);
+    return verifyJwt(token, secret);
+  }
+
+  async signTokenForUser(user: Pick<PublicUserProfile, 'id' | 'username' | 'role'>): Promise<string> {
+    const secret = await this.getJwtSecret();
+    return signJwt(
+      { sub: user.id, username: user.username, role: user.role },
+      secret,
+      this.jwtTtlSec,
+    );
+  }
+
+  async verifyToken(token: string): Promise<PublicUserProfile | null> {
+    const payload = await this.verifyTokenPayload(token);
     if (!payload) return null;
     return this.getUserById(payload.sub);
+  }
+
+  async changePassword(
+    userId: string,
+    currentPassword: string,
+    newPassword: string,
+  ): Promise<{ passwordHash: string; user: PublicUserProfile }> {
+    if (newPassword.length < 6) {
+      throw new Error('La nueva contraseña debe tener al menos 6 caracteres');
+    }
+    return this.enqueue(async () => {
+      const existing = this.users.get(userId);
+      if (!existing) {
+        throw new Error(`Usuario "${userId}" no encontrado`);
+      }
+      if (!verifyPassword(currentPassword, existing.passwordHash)) {
+        throw new Error('La contraseña actual es incorrecta');
+      }
+      const nextHash = hashPassword(newPassword);
+      existing.passwordHash = nextHash;
+      existing.lastActivityAt = new Date().toISOString();
+      this.users.set(userId, existing);
+      await this.persistAtomic();
+      return {
+        passwordHash: nextHash,
+        user: this.toPublicUser(existing),
+      };
+    });
+  }
+
+  upsertUserRecord(record: StoredUserRecord): StoredUserRecord {
+    const parsed = StoredUserRecordSchema.parse(record);
+    const normalized: StoredUserRecord = {
+      ...parsed,
+      lastActivityAt: parsed.lastActivityAt ?? parsed.createdAt,
+    };
+    this.users.set(normalized.id, normalized);
+    return structuredClone(normalized);
+  }
+
+  resolveRoleForNewUser(username: string, existingUserCount: number): UserRole {
+    const configuredAdmin = this.getConfiguredAdminUsername();
+    const lower = username.trim().toLowerCase();
+    return (configuredAdmin.length > 0 && lower === configuredAdmin) || existingUserCount === 0
+      ? 'admin'
+      : 'user';
+  }
+
+  isConfiguredAdmin(username: string): boolean {
+    const configuredAdmin = this.getConfiguredAdminUsername();
+    return configuredAdmin.length > 0 && username.trim().toLowerCase() === configuredAdmin;
   }
 
   async saveUserState(userId: string, state: AppState): Promise<AppState> {
@@ -496,6 +587,20 @@ export class UserAuthStore {
     }
   }
 
+  async updateUserRole(userId: string, role: UserRole): Promise<PublicUserProfile> {
+    return this.enqueue(async () => {
+      const existing = this.users.get(userId);
+      if (!existing) {
+        throw new Error(`Usuario "${userId}" no encontrado`);
+      }
+      existing.role = role;
+      existing.lastActivityAt = new Date().toISOString();
+      this.users.set(userId, existing);
+      await this.persistAtomic();
+      return this.toPublicUser(existing);
+    });
+  }
+
   getUserRecordById(userId: string): StoredUserRecord | null {
     const record = this.users.get(userId);
     return record ? structuredClone(record) : null;
@@ -509,6 +614,7 @@ export class UserAuthStore {
    * Hydrates user records loaded from MongoDB into memory without overwriting newer entries.
    */
   hydrateFromRecords(records: StoredUserRecord[]): void {
+    this.hydratedFromMongo = true;
     for (const record of records) {
       const parsed = StoredUserRecordSchema.safeParse(record);
       if (parsed.success) {
