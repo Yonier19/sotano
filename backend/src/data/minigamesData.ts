@@ -32,6 +32,8 @@ export const BUILTIN_MINIGAMES: BuiltinMinigamesMap = {
     '¿Qué planeta es conocido como el planeta rojo?': 'Marte',
     '¿Cuántos lados tiene un heptágono?': '7',
     '¿Cuál es el elemento químico con símbolo Fe?': 'Hierro',
+    '¿Cuál es el país más poblado del mundo actualmente?': 'India',
+    '¿Cuál es el país más pequeño del mundo?': 'Ciudad del Vaticano',
   },
   pelicula: {
     'Un ex-marine parapléjico controla un cuerpo biológico azul en el planeta Pandora.': 'Avatar',
@@ -45,6 +47,12 @@ export const BUILTIN_MINIGAMES: BuiltinMinigamesMap = {
       'El Senor De Los Anillos',
     'Un niño mexicano amante de la música cruza accidentalmente a la Tierra de los Muertos en Día de Muertos.':
       'Coco',
+    'Dos monstruos trabajan asustando niños para generar energía hasta que una niña entra a su mundo.':
+      'Monsters Inc',
+    'Un multimillonario crea un parque temático con dinosaurios clonados que escapan de sus jaulas.':
+      'Jurassic Park',
+    'El patriarca de una familia mafiosa de Nueva York transfiere el control de su imperio clandestino a su hijo.':
+      'El Padrino',
   },
   anime: {
     'Dos hermanos alquimistas buscan la Piedra Filosofal tras perder partes de sus cuerpos.':
@@ -59,6 +67,14 @@ export const BUILTIN_MINIGAMES: BuiltinMinigamesMap = {
       'Boku No Hero Academia',
     'Guerreros buscan siete esferas mágicas que invocan a un dragón capaz de cumplir deseos.':
       'Dragon Ball',
+    'La historia de varias generaciones de una familia marcada por una estrella en el hombro y poderes llamados Stands.':
+      "JoJo's Bizarre Adventure",
+    'Adolescentes pilotan mechas gigantes llamados EVA para defender Tokio-3 de los Ángeles.':
+      'Neon Genesis Evangelion',
+    'Los alumnos de una clase deben asesinar a su profesor con tentáculos amarillos antes de que destruya la Tierra.':
+      'Assassination Classroom',
+    'Un guerrero solitario con una espada gigante porta la Marca del Sacrificio en un mundo oscuro.':
+      'Berserk',
   },
   emoji: {
     '🦇 🚗 🃏 🌃': 'Batman',
@@ -66,6 +82,8 @@ export const BUILTIN_MINIGAMES: BuiltinMinigamesMap = {
     '🏐 🐦‍⬛ 🧡 🤾‍♂️': 'Haikyuu',
     '🎸 💀 🌼 🇲🇽': 'Coco',
     '🧱 🗡️ 🐎 💀': 'Shingeki No Kyojin',
+    '📓 🍎 💀 🖊️': 'Death Note',
+    '⚡ 👓 🧙‍♂️ 🧹': 'Harry Potter',
   },
 };
 

@@ -8,7 +8,7 @@
  */
 
 export function stripSotanoMarkdown(text: string): string {
-  return text.replace(/[*_`~>|]/g, '');
+  return text.replace(/^[ \t]*#{1,6}\s+/gm, '').replace(/[*_`~>|]/g, '');
 }
 
 function normalizeForFilter(text: string): string {

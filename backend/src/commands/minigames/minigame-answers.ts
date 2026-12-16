@@ -271,6 +271,7 @@ export function normalizeMinigameText(text: string): string {
  */
 export function normalizeEmojiSequence(text: string): string {
   return stripMinigameMarkdown(text)
+    .replace(/^#+\s*/g, '')
     .replace(/\uFE0F/g, '')
     .replace(/\s+/g, '')
     .trim();

@@ -705,10 +705,10 @@ describe('Farmea Minigames Enhancements (13 Trivia Seed, 1000ms Delay, 20s Auto-
   });
 
   it('5) prioritizes BUILTIN_MINIGAMES -> MongoDB -> Gemini with 1000ms delay and merges builtin (source: "builtin") with MongoDB in GET /api/minigames', async () => {
-    expect(Object.keys(BUILTIN_MINIGAMES.trivia)).toHaveLength(17);
-    expect(Object.keys(BUILTIN_MINIGAMES.pelicula)).toHaveLength(6);
-    expect(Object.keys(BUILTIN_MINIGAMES.anime)).toHaveLength(6);
-    expect(Object.keys(BUILTIN_MINIGAMES.emoji)).toHaveLength(5);
+    expect(Object.keys(BUILTIN_MINIGAMES.trivia)).toHaveLength(19);
+    expect(Object.keys(BUILTIN_MINIGAMES.pelicula)).toHaveLength(9);
+    expect(Object.keys(BUILTIN_MINIGAMES.anime)).toHaveLength(10);
+    expect(Object.keys(BUILTIN_MINIGAMES.emoji)).toHaveLength(7);
 
     const { entries, models } = createMinigameMongoMock();
     // Seed only 1 custom MongoDB entry (NOT in BUILTIN_MINIGAMES)
@@ -1722,6 +1722,15 @@ describe('Farmea Minigames Enhancements (13 Trivia Seed, 1000ms Delay, 20s Auto-
       ],
     ).toBe('Coco');
     expect(BUILTIN_MINIGAMES.emoji['🧱 🗡️ 🐎 💀']).toBe('Shingeki No Kyojin');
+    expect(BUILTIN_MINIGAMES.emoji['📓 🍎 💀 🖊️']).toBe('Death Note');
+    expect(BUILTIN_MINIGAMES.emoji['⚡ 👓 🧙‍♂️ 🧹']).toBe('Harry Potter');
+    // Verify `# ` Discord heading prefix on emojis normalizes cleanly
+    expect(normalizeMinigameKey('emoji', '# 📓 🍎 💀 🖊️')).toBe(
+      normalizeMinigameKey('emoji', '📓 🍎 💀 🖊️'),
+    );
+    expect(normalizeMinigameKey('emoji', '# ⚡ 👓 🧙‍♂️ 🧹')).toBe(
+      normalizeMinigameKey('emoji', '⚡ 👓 🧙‍♂️ 🧹'),
+    );
 
     // End-to-end auto-learn in MongoDB for "❌ Incorrecto. La película era Coco."
     const { entries, models } = createMinigameMongoMock();
