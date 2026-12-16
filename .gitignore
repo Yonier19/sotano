@@ -16,6 +16,22 @@ build/
 /backend/data/secrets.enc
 /data/
 /backend/data/
+frontend/src/config/personalAppConfig.ts
+src/config/personalAppConfig.ts
+
+# Android & APK build artifacts (never commit compiled APKs or keystores)
+*.apk
+*.aab
+*.ap_
+*.keystore
+*.jks
+frontend/android/local.properties
+frontend/android/.gradle/
+frontend/android/build/
+frontend/android/app/build/
+frontend/android/app/release/
+frontend/android/app/debug/
+frontend/android/capacitor-cordova-android-plugins/build/
 
 # Test & coverage
 coverage/

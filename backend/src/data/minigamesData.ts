@@ -41,6 +41,10 @@ export const BUILTIN_MINIGAMES: BuiltinMinigamesMap = {
       'Indiana Jones',
     'Un joven con bajo coeficiente intelectual corre por todo Estados Unidos viviendo grandes momentos históricos.':
       'Forrest Gump',
+    'Un hobbit hereda un anillo oscuro y debe viajar hasta un volcán para destruirlo.':
+      'El Senor De Los Anillos',
+    'Un niño mexicano amante de la música cruza accidentalmente a la Tierra de los Muertos en Día de Muertos.':
+      'Coco',
   },
   anime: {
     'Dos hermanos alquimistas buscan la Piedra Filosofal tras perder partes de sus cuerpos.':
@@ -51,12 +55,17 @@ export const BUILTIN_MINIGAMES: BuiltinMinigamesMap = {
       'Cowboy Bebop',
     'Un niño huérfano sin magia recibe un grimorio de cinco hojas con un demonio antimagia.':
       'Black Clover',
+    "Un joven sin poderes hereda el don 'One For All' para entrar a la academia de héroes U.A.":
+      'Boku No Hero Academia',
+    'Guerreros buscan siete esferas mágicas que invocan a un dragón capaz de cumplir deseos.':
+      'Dragon Ball',
   },
   emoji: {
     '🦇 🚗 🃏 🌃': 'Batman',
     '🦖 🏝️ 🧬 🚙': 'Jurassic Park',
     '🏐 🐦‍⬛ 🧡 🤾‍♂️': 'Haikyuu',
     '🎸 💀 🌼 🇲🇽': 'Coco',
+    '🧱 🗡️ 🐎 💀': 'Shingeki No Kyojin',
   },
 };
 

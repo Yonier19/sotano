@@ -109,10 +109,15 @@ export function extractPresetConfig(state: AppState): PresetConfig {
  */
 export function applyPresetConfigToState(currentState: AppState, config: PresetConfig): AppState {
   const cleanConfig = PresetConfigSchema.parse(config);
+  const sanitizedCommands = cleanConfig.commands.map((cmd) =>
+    (cmd.id === 'sotano-work' || cmd.id === 'sotano-cofre') && cmd.intervalSec < 300
+      ? { ...cmd, intervalSec: 305 }
+      : cmd,
+  );
   return AppStateSchema.parse({
     ...currentState,
     settings: cleanConfig.settings,
-    commands: cleanConfig.commands,
+    commands: sanitizedCommands,
     golem: {
       ...cleanConfig.golem,
       channelId: currentState.golem.channelId,

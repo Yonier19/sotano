@@ -1,3 +1,11 @@
+import { Preferences } from '@capacitor/preferences';
+import {
+  getPersonalAppConfig,
+  getStoredCustomServerUrl,
+  isNativeCapacitorApp,
+  resolveApiUrl,
+  setCustomServerUrl,
+} from './config/appConfig';
 import type {
   AccountCommandOverride,
   AccountProfile,
@@ -49,13 +57,57 @@ export function setStoredAuthToken(token: string | null): void {
   } catch {
     // Ignore storage errors in restricted environments
   }
+
+  if (isNativeCapacitorApp()) {
+    void (token
+      ? Preferences.set({ key: AUTH_TOKEN_STORAGE_KEY, value: token })
+      : Preferences.remove({ key: AUTH_TOKEN_STORAGE_KEY })
+    ).catch(() => undefined);
+  }
 }
 
 /**
- * Completely clears all persisted client session keys (`localStorage` and `sessionStorage`)
- * on logout or account switch so no previous user's data ever remains visible.
+ * Hydrates the persisted JWT token from Capacitor `Preferences` (Android SharedPreferences)
+ * or `PERSONAL_APP_CONFIG.AUTO_LOGIN.jwtToken` when launching the native APK.
+ */
+export async function hydrateStoredAuthToken(): Promise<string | null> {
+  const localToken = getStoredAuthToken();
+  if (localToken) {
+    if (isNativeCapacitorApp()) {
+      void Preferences.set({ key: AUTH_TOKEN_STORAGE_KEY, value: localToken }).catch(() => undefined);
+    }
+    return localToken;
+  }
+
+  if (isNativeCapacitorApp()) {
+    try {
+      const { value } = await Preferences.get({ key: AUTH_TOKEN_STORAGE_KEY });
+      if (value && value.trim().length > 0) {
+        setStoredAuthToken(value.trim());
+        return value.trim();
+      }
+    } catch {
+      // Ignore Preferences error
+    }
+  }
+
+  const personal = getPersonalAppConfig();
+  const presetJwt = personal.AUTO_LOGIN?.enabled ? personal.AUTO_LOGIN.jwtToken?.trim() : '';
+  if (presetJwt) {
+    setStoredAuthToken(presetJwt);
+    return presetJwt;
+  }
+
+  return null;
+}
+
+/**
+ * Completely clears all persisted client session keys (`localStorage`, `sessionStorage`,
+ * and Capacitor `Preferences` JWT) on logout or account switch so no previous user's data
+ * ever remains visible, while preserving any custom Android server URL.
  */
 export function clearAllClientSessionStorage(): void {
+  const preservedServerUrl = getStoredCustomServerUrl();
   try {
     window.localStorage.clear();
   } catch {
@@ -66,12 +118,19 @@ export function clearAllClientSessionStorage(): void {
   } catch {
     // Ignore restricted sessionStorage
   }
+  if (isNativeCapacitorApp()) {
+    void Preferences.remove({ key: AUTH_TOKEN_STORAGE_KEY }).catch(() => undefined);
+  }
+  if (preservedServerUrl) {
+    void setCustomServerUrl(preservedServerUrl);
+  }
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const token = getStoredAuthToken();
   const authHeaders: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
-  const response = await fetch(url, {
+  const resolvedUrl = resolveApiUrl(url);
+  const response = await fetch(resolvedUrl, {
     headers: {
       'Content-Type': 'application/json',
       ...authHeaders,

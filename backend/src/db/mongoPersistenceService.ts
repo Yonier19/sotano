@@ -253,6 +253,13 @@ function computeMasterSwitchFlags(commands: BotCommand[], account: AccountProfil
   };
 }
 
+function sanitizeMinIntervalSec(commandId: string, intervalSec: number): number {
+  if ((commandId === 'sotano-work' || commandId === 'sotano-cofre') && intervalSec < 300) {
+    return 305;
+  }
+  return intervalSec;
+}
+
 function buildAccountCommandStates(
   account: AccountProfile,
   globalCommands: BotCommand[],
@@ -270,14 +277,13 @@ function buildAccountCommandStates(
   return combined.map((cmd) => {
     const ov = account.commandOverrides?.[cmd.id];
     const audit = scheduleStateStore?.getAuditEntry(account.id, cmd.id);
+    const rawInterval =
+      typeof ov?.intervalSec === 'number' && ov.intervalSec > 0 ? ov.intervalSec : cmd.intervalSec;
     return {
       commandId: cmd.id,
       name: cmd.name,
       commandText: ov?.commandText?.trim() || cmd.commandText,
-      intervalSec:
-        typeof ov?.intervalSec === 'number' && ov.intervalSec > 0
-          ? ov.intervalSec
-          : cmd.intervalSec,
+      intervalSec: sanitizeMinIntervalSec(cmd.id, rawInterval),
       botTarget: inferBotTarget(cmd),
       enabled: typeof ov?.enabled === 'boolean' ? ov.enabled : cmd.enabled,
       autoConfirmButton: cmd.autoConfirmButton,
@@ -298,6 +304,15 @@ function buildAccountCommandStates(
 }
 
 function toAccountProfile(doc: IAccountProfile): AccountProfile {
+  const rawOverrides = (doc.commandOverrides ?? {}) as AccountProfile['commandOverrides'];
+  const sanitizedOverrides: AccountProfile['commandOverrides'] = {};
+  for (const [cmdId, ov] of Object.entries(rawOverrides)) {
+    if (!ov) continue;
+    sanitizedOverrides[cmdId] =
+      typeof ov.intervalSec === 'number'
+        ? { ...ov, intervalSec: sanitizeMinIntervalSec(cmdId, ov.intervalSec) }
+        : ov;
+  }
   return {
     id: doc.accountId,
     alias: doc.name,
@@ -305,9 +320,12 @@ function toAccountProfile(doc: IAccountProfile): AccountProfile {
     enabled: typeof doc.enabled === 'boolean' ? doc.enabled : doc.isActive,
     isDonor: Boolean(doc.isDonor),
     pausedByCaptcha: Boolean(doc.pausedByCaptcha),
-    commandOverrides: (doc.commandOverrides ?? {}) as AccountProfile['commandOverrides'],
+    commandOverrides: sanitizedOverrides,
     customCommands: Array.isArray(doc.customCommands)
-      ? (doc.customCommands as unknown as BotCommand[])
+      ? (doc.customCommands as unknown as BotCommand[]).map((c) => ({
+          ...c,
+          intervalSec: sanitizeMinIntervalSec(c.id, c.intervalSec),
+        }))
       : [],
   };
 }
@@ -538,7 +556,11 @@ export class MongoPersistenceService {
             id: c.commandId,
             name: c.name,
             commandText: c.commandText,
-            intervalSec: c.intervalSec,
+            intervalSec:
+              (c.commandId === 'sotano-work' || c.commandId === 'sotano-cofre') &&
+              c.intervalSec < 300
+                ? 305
+                : c.intervalSec,
             botTarget: c.botTarget,
             enabled: c.enabled,
             autoConfirmButton: c.autoConfirmButton,
@@ -729,7 +751,7 @@ export class MongoPersistenceService {
     defaultCommands: BotCommand[],
   ): StoredUserRecord {
     const baseState = u.appState ? AppStateSchema.safeParse(u.appState) : null;
-    const mergedState: AppState = baseState?.success
+    const rawMergedState: AppState = baseState?.success
       ? {
           ...baseState.data,
           accounts:
@@ -742,6 +764,14 @@ export class MongoPersistenceService {
           commands: defaultCommands,
           accounts: ownedAccounts.slice(0, MAX_ACCOUNTS).map(toAccountProfile),
         });
+
+    const mergedState: AppState = {
+      ...rawMergedState,
+      commands: rawMergedState.commands.map((cmd) => ({
+        ...cmd,
+        intervalSec: sanitizeMinIntervalSec(cmd.id, cmd.intervalSec),
+      })),
+    };
 
     return {
       id: u.userId,
@@ -1126,7 +1156,10 @@ export class MongoPersistenceService {
                 commandId: entry.commandId,
                 name: entry.commandId,
                 commandText: entry.commandId,
-                intervalSec: 60,
+                intervalSec:
+                  entry.commandId === 'sotano-work' || entry.commandId === 'sotano-cofre'
+                    ? 305
+                    : 60,
                 botTarget: entry.commandId.startsWith('sotano-') ? 'Sotano' : 'Nekotina',
                 enabled: true,
                 autoConfirmButton: false,

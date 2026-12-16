@@ -706,9 +706,9 @@ describe('Farmea Minigames Enhancements (13 Trivia Seed, 1000ms Delay, 20s Auto-
 
   it('5) prioritizes BUILTIN_MINIGAMES -> MongoDB -> Gemini with 1000ms delay and merges builtin (source: "builtin") with MongoDB in GET /api/minigames', async () => {
     expect(Object.keys(BUILTIN_MINIGAMES.trivia)).toHaveLength(17);
-    expect(Object.keys(BUILTIN_MINIGAMES.pelicula)).toHaveLength(4);
-    expect(Object.keys(BUILTIN_MINIGAMES.anime)).toHaveLength(4);
-    expect(Object.keys(BUILTIN_MINIGAMES.emoji)).toHaveLength(4);
+    expect(Object.keys(BUILTIN_MINIGAMES.pelicula)).toHaveLength(6);
+    expect(Object.keys(BUILTIN_MINIGAMES.anime)).toHaveLength(6);
+    expect(Object.keys(BUILTIN_MINIGAMES.emoji)).toHaveLength(5);
 
     const { entries, models } = createMinigameMongoMock();
     // Seed only 1 custom MongoDB entry (NOT in BUILTIN_MINIGAMES)
@@ -1442,5 +1442,369 @@ describe('Farmea Minigames Enhancements (13 Trivia Seed, 1000ms Delay, 20s Auto-
       detachSchedule();
       await engine.stop();
     }
+  });
+
+  it('10) enforces exclusive 1-minigame-at-a-time per channel (blocks *trivia while *pelicula is active and releases immediately on result or 20s TTL)', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+
+    const repo = new LocalRepository({
+      configFilePath: path.join(tempDir, 'state-mg-lock.json'),
+      secretStore: new InMemorySecretStore(),
+    });
+    await repo.init();
+
+    const account = makeAccount({ id: 'acc-mg-lock', channelId: 'chan-mg-lock' });
+    await repo.setAccountToken(account.id, 'tok-mg-lock');
+
+    const registry = createDefaultCommandRegistry();
+    const peliculaCmd = registry.get(SOTANO_PELICULA_COMMAND_ID)!.defaultCommand();
+    peliculaCmd.enabled = true;
+    peliculaCmd.intervalSec = 300;
+
+    const triviaCmd = registry.get(SOTANO_TRIVIA_COMMAND_ID)!.defaultCommand();
+    triviaCmd.enabled = true;
+    triviaCmd.intervalSec = 300;
+
+    await repo.updateState((s) => ({
+      ...s,
+      dryRun: false,
+      settings: {
+        ...s.settings,
+        sotanoBotId: '777000999',
+        allowedBotIds: ['777000999'],
+      },
+      accounts: [account],
+      commands: [peliculaCmd, triviaCmd],
+    }));
+
+    const liveLogs = new LiveLogStore();
+    const schedule = new ScheduleStateStore();
+    const diagnostics = new DiagnosticEngine();
+    const sentMessages: string[] = [];
+
+    const responder = new MinigameAutoResponder({
+      dictionaryStore: new MinigameDictionaryStore({
+        filePath: path.join(tempDir, 'minigames-lock.json'),
+        initialDictionary: { trivia: {}, emoji: {}, pelicula: {}, anime: {} },
+      }),
+      geminiSolver: async () => ({ answer: null }),
+      answerDelayMs: 500,
+    });
+
+    const engine = new DiscordAccountEngine({
+      accountId: account.id,
+      repository: repo,
+      liveLogStore: liveLogs,
+      scheduleStateStore: schedule,
+      commandRegistry: registry,
+      interactionHelper: new NetworkInteractionHelper({
+        dryRun: () => false,
+        liveLogStore: liveLogs,
+        diagnosticEngine: diagnostics,
+      }),
+      autoRepairManager: new HybridAutoRepairManager(),
+      golemManager: new GolemManager(),
+      extraLifeManager: new ExtraLifeManager(),
+      missionManager: new NetworkMissionManager({ diagnosticEngine: diagnostics }),
+      diagnosticEngine: diagnostics,
+      minigameResponder: responder,
+      typingDelayMsRange: [0, 0],
+      dispatchCadenceMs: 5_000,
+      fetchFn: async (url, init) => {
+        if (url.endsWith('/messages')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { content?: string };
+          if (body.content) sentMessages.push(body.content);
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                id: `sent-${sentMessages.length}`,
+                channel_id: account.channelId,
+                content: body.content ?? '',
+              }),
+          };
+        }
+        return { ok: true, status: 204, text: async () => '' };
+      },
+    });
+    vi.spyOn(engine, 'connectGateway').mockResolvedValue(undefined);
+
+    try {
+      await engine.start();
+
+      // T=2s -> *pelicula fires first; activeMinigameByChannel is locked
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(sentMessages).toEqual(['*pelicula']);
+      expect(engine.hasActiveMinigameInChannel(account.channelId)).toBe(true);
+
+      // SótanoBot posts an unknown *pelicula clue (module settles as unknown, but SótanoBot's 20s round is STILL open!)
+      await engine.handleDispatchEvent('MESSAGE_CREATE', {
+        id: 'pel-open-1',
+        channel_id: account.channelId,
+        author: { id: '777000999', bot: true },
+        content:
+          '🎬 Adivina la Película\n🔎 Pista: Una película desconocida de prueba en el espacio profundo.\n⏳ Escribe tu respuesta (20s)',
+        embeds: [],
+      });
+
+      // Even after *trivia's T=5s timer and another 5s dispatcher tick (T=12s), *trivia MUST NOT fire while *pelicula is active!
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(sentMessages).toEqual(['*pelicula']);
+      expect(engine.hasActiveMinigameInChannel(account.channelId)).toBe(true);
+
+      // SótanoBot closes *pelicula with a result -> releases activeMinigameByChannel IMMEDIATELY!
+      await engine.handleDispatchEvent('MESSAGE_CREATE', {
+        id: 'pel-res-1',
+        channel_id: account.channelId,
+        author: { id: '777000999', bot: true },
+        content: '⏰ Tiempo agotado. La película era Interstellar.',
+        embeds: [],
+      });
+      expect(engine.hasActiveMinigameInChannel(account.channelId)).toBe(false);
+
+      // Next 5s dispatcher tick now sends *trivia cleanly!
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(sentMessages).toEqual(['*pelicula', '*trivia']);
+    } finally {
+      await engine.stop();
+    }
+  });
+
+  it('11) discards late Gemini replies (>18s elapsed or after round already closed) without sending anything to Discord', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+
+    const { entries, models } = createMinigameMongoMock();
+    const mongoPersistence = new MongoPersistenceService({ enabled: true, models });
+
+    const repo = new LocalRepository({
+      configFilePath: path.join(tempDir, 'state-stale.json'),
+      secretStore: new InMemorySecretStore(),
+    });
+    await repo.init();
+    const account = makeAccount({ id: 'acc-stale', channelId: 'chan-stale' });
+    const mgCommands = makeMinigameCommands();
+    await repo.updateState((s) => ({
+      ...s,
+      dryRun: true,
+      accounts: [account],
+      commands: mgCommands,
+    }));
+
+    const sent: string[] = [];
+    let resolveSlowGemini: ((val: { answer: string | null }) => void) | null = null;
+    const responder = new MinigameAutoResponder({
+      dictionaryStore: new MinigameDictionaryStore({
+        filePath: path.join(tempDir, 'minigames-stale.json'),
+        initialDictionary: { trivia: {}, emoji: {}, pelicula: {}, anime: {} },
+      }),
+      mongoPersistence,
+      useBuiltinDictionary: false,
+      answerDelayMs: 1_000,
+      maxGeminiReplyWindowMs: 18_000,
+      geminiSolver: () =>
+        new Promise((resolve) => {
+          resolveSlowGemini = resolve;
+        }),
+    });
+
+    const makeCtx = () =>
+      createCommandContext({
+        account,
+        command: mgCommands[2]!,
+        repository: repo,
+        liveLogStore: new LiveLogStore(),
+        diagnosticEngine: new DiagnosticEngine(),
+        minigameResponder: responder,
+        interactionHelper: new InteractionHelper(),
+        autoRepairManager: new DefaultAutoRepairManager(),
+        missionManager: new DefaultMissionManager(),
+        sendMessage: async (content) => {
+          sent.push(content);
+          return null;
+        },
+        waitForNekotinaResponse: async () => null,
+      });
+
+    // Case A: Gemini resolves AFTER 19 seconds (> 18s limit) -> discarded, NOT sent to Discord!
+    const pLate = responder.handleMessageEvent(
+      'MESSAGE_CREATE',
+      {
+        id: 'stale-q-1',
+        channelId: account.channelId,
+        authorId: '777000999',
+        authorBot: true,
+        content:
+          '🎬 Adivina la Película\n🔎 Pista: Película misteriosa que tarda demasiado en Gemini.\n⏳ Escribe tu respuesta (20s)',
+        embeds: [],
+      },
+      makeCtx(),
+    );
+    await vi.advanceTimersByTimeAsync(19_000);
+    resolveSlowGemini!({ answer: 'Coco' });
+    const rLate = await pLate;
+    expect(rLate.answered).toBe(false);
+    expect(rLate.skippedReason).toBe('stale-gemini');
+    expect(sent).toHaveLength(0);
+
+    // Case B: Round closes via SótanoBot result BEFORE Gemini resolves -> discarded, NOT sent to Discord!
+    const pClosed = responder.handleMessageEvent(
+      'MESSAGE_CREATE',
+      {
+        id: 'stale-q-2',
+        channelId: account.channelId,
+        authorId: '777000999',
+        authorBot: true,
+        content:
+          '🎬 Adivina la Película\n🔎 Pista: Otra película cerrada antes de tiempo.\n⏳ Escribe tu respuesta (20s)',
+        embeds: [],
+      },
+      makeCtx(),
+    );
+    await vi.advanceTimersByTimeAsync(2_000);
+    // SótanoBot closes round with official answer while Gemini is still pending
+    await responder.handleMessageEvent(
+      'MESSAGE_CREATE',
+      {
+        id: 'stale-res-2',
+        channelId: account.channelId,
+        authorId: '777000999',
+        authorBot: true,
+        content: '❌ Incorrecto. La película era Matrix.',
+        embeds: [],
+      },
+      makeCtx(),
+    );
+    resolveSlowGemini!({ answer: 'WrongLateGuess' });
+    const rClosed = await pClosed;
+    await mongoPersistence.flush();
+
+    expect(rClosed.answered).toBe(false);
+    expect(rClosed.skippedReason).toBe('stale-gemini');
+    expect(sent).toHaveLength(0); // NEVER sent late guess to channel!
+    // Official auto-learned answer ("Matrix") was preserved and NOT overwritten by Gemini's late guess
+    expect(entries.some((e) => e.answer === 'Matrix' && e.source === 'auto-learned')).toBe(true);
+    expect(entries.some((e) => e.answer === 'WrongLateGuess')).toBe(false);
+  });
+
+  it('12) auto-learns case-insensitive "❌ Incorrecto. La película era Coco." and includes all 5 new BUILTIN_MINIGAMES entries', async () => {
+    // Verify case-insensitive extraction for "La película era Coco." and variants
+    expect(extractOfficialAnswerFromResult('❌ Incorrecto. La película era Coco.')).toBe('Coco');
+    expect(extractOfficialAnswerFromResult('❌ Fallaste. el anime ERA dragon ball.')).toBe(
+      'dragon ball',
+    );
+    // Trivia question containing Spanish word "era" must NOT falsely match as a result
+    expect(
+      extractOfficialAnswerFromResult(
+        '🌍 Trivia de Cultura General\nPregunta: ¿En qué era geológica vivieron los dinosaurios?',
+      ),
+    ).toBeNull();
+
+    // Verify all 5 newly added BUILTIN_MINIGAMES entries
+    expect(
+      BUILTIN_MINIGAMES.anime[
+        "Un joven sin poderes hereda el don 'One For All' para entrar a la academia de héroes U.A."
+      ],
+    ).toBe('Boku No Hero Academia');
+    expect(
+      BUILTIN_MINIGAMES.anime[
+        'Guerreros buscan siete esferas mágicas que invocan a un dragón capaz de cumplir deseos.'
+      ],
+    ).toBe('Dragon Ball');
+    expect(
+      BUILTIN_MINIGAMES.pelicula[
+        'Un hobbit hereda un anillo oscuro y debe viajar hasta un volcán para destruirlo.'
+      ],
+    ).toBe('El Senor De Los Anillos');
+    expect(
+      BUILTIN_MINIGAMES.pelicula[
+        'Un niño mexicano amante de la música cruza accidentalmente a la Tierra de los Muertos en Día de Muertos.'
+      ],
+    ).toBe('Coco');
+    expect(BUILTIN_MINIGAMES.emoji['🧱 🗡️ 🐎 💀']).toBe('Shingeki No Kyojin');
+
+    // End-to-end auto-learn in MongoDB for "❌ Incorrecto. La película era Coco."
+    const { entries, models } = createMinigameMongoMock();
+    const mongoPersistence = new MongoPersistenceService({ enabled: true, models });
+
+    const repo = new LocalRepository({
+      configFilePath: path.join(tempDir, 'state-coco.json'),
+      secretStore: new InMemorySecretStore(),
+    });
+    await repo.init();
+    const account = makeAccount({ id: 'acc-coco', channelId: 'chan-coco' });
+    const mgCommands = makeMinigameCommands();
+    await repo.updateState((s) => ({
+      ...s,
+      dryRun: true,
+      accounts: [account],
+      commands: mgCommands,
+    }));
+
+    const sent: string[] = [];
+    const responder = new MinigameAutoResponder({
+      dictionaryStore: new MinigameDictionaryStore({
+        filePath: path.join(tempDir, 'minigames-coco.json'),
+        initialDictionary: { trivia: {}, emoji: {}, pelicula: {}, anime: {} },
+      }),
+      mongoPersistence,
+      useBuiltinDictionary: false,
+      geminiSolver: async () => ({ answer: null }),
+      answerDelayMs: 10,
+    });
+
+    const makeCtx = () =>
+      createCommandContext({
+        account,
+        command: mgCommands[2]!,
+        repository: repo,
+        liveLogStore: new LiveLogStore(),
+        diagnosticEngine: new DiagnosticEngine(),
+        minigameResponder: responder,
+        interactionHelper: new InteractionHelper(),
+        autoRepairManager: new DefaultAutoRepairManager(),
+        missionManager: new DefaultMissionManager(),
+        sendMessage: async (content) => {
+          sent.push(content);
+          return null;
+        },
+        waitForNekotinaResponse: async () => null,
+      });
+
+    await responder.handleMessageEvent(
+      'MESSAGE_CREATE',
+      {
+        id: 'coco-q-1',
+        channelId: account.channelId,
+        authorId: '777000999',
+        authorBot: true,
+        content:
+          '🎬 Adivina la Película\n🔎 Pista: Un niño mexicano amante de la música cruza a la Tierra de los Muertos.\n⏳ Escribe tu respuesta (20s)',
+        embeds: [],
+      },
+      makeCtx(),
+    );
+
+    const res = await responder.handleMessageEvent(
+      'MESSAGE_CREATE',
+      {
+        id: 'coco-res-1',
+        channelId: account.channelId,
+        authorId: '777000999',
+        authorBot: true,
+        content: '❌ Incorrecto. La película era Coco.',
+        embeds: [],
+      },
+      makeCtx(),
+    );
+    await mongoPersistence.flush();
+
+    expect(res.answered).toBe(false);
+    expect(res.skippedReason).toBe('result-message');
+    expect(res.learnedAnswer).toBe('Coco');
+    expect(sent).toHaveLength(0);
+    expect(
+      entries.some((e) => e.category === 'pelicula' && e.answer === 'Coco' && e.source === 'auto-learned'),
+    ).toBe(true);
   });
 });

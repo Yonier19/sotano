@@ -39,10 +39,23 @@ export const SOTANO_ANIME_COMMAND_ID = 'sotano-anime';
 
 export const DEFAULT_MINIGAME_INTERVAL_SEC = 300;
 export const DEFAULT_MINIGAME_ROUND_TIMEOUT_MS = 20_000;
+export const ACTIVE_MINIGAME_LOCK_TTL_MS = 20_000;
+export const MAX_GEMINI_REPLY_WINDOW_MS = 18_000;
 export const DEFAULT_MINIGAME_ANSWER_DELAY_MS = 1_000;
 export const DEFAULT_LAST_QUESTION_TTL_MS = 30_000;
 export const MIN_LAST_QUESTION_TTL_MS = 25_000;
 const NEKOTINA_BOT_ID = '429457053791158281';
+
+export const MINIGAME_COMMAND_IDS = new Set<string>([
+  SOTANO_TRIVIA_COMMAND_ID,
+  SOTANO_EMOJI_COMMAND_ID,
+  SOTANO_PELICULA_COMMAND_ID,
+  SOTANO_ANIME_COMMAND_ID,
+]);
+
+export function isMinigameCommandId(commandId: string): boolean {
+  return MINIGAME_COMMAND_IDS.has(commandId);
+}
 
 export const MINIGAME_COMMAND_ID_BY_TYPE: Record<MinigameType, string> = {
   trivia: SOTANO_TRIVIA_COMMAND_ID,
@@ -70,6 +83,7 @@ export interface MinigameHandleResult {
     | 'result-message'
     | 'disabled'
     | 'duplicate-message'
+    | 'stale-gemini'
     | 'empty-question';
 }
 
@@ -175,6 +189,7 @@ export class MinigameAutoResponder extends EventEmitter {
   private readonly mongoPersistence?: MongoPersistenceService;
   private readonly geminiSolver: GeminiMinigameSolverFn;
   private readonly geminiTimeoutMs: number;
+  private readonly maxGeminiReplyWindowMs: number;
   private readonly answerDelayMs: number;
   private readonly lastQuestionTtlMs: number;
   private readonly useBuiltinDictionary: boolean;
@@ -182,6 +197,7 @@ export class MinigameAutoResponder extends EventEmitter {
   private readonly processedQuestionIds = new Set<string>();
   private readonly inFlightMessageKeys = new Set<string>();
   private readonly inFlightChannels = new Map<string, number>();
+  private readonly roundGenerationByChannel = new Map<string, number>();
   private readonly reportedUnknownKeys = new Set<string>();
   private readonly inFlightGeminiKeys = new Set<string>();
   private readonly pendingQuestions = new Map<string, UnknownMinigameQuestionEvent>();
@@ -194,6 +210,8 @@ export class MinigameAutoResponder extends EventEmitter {
       mongoPersistence?: MongoPersistenceService;
       geminiSolver?: GeminiMinigameSolverFn;
       geminiTimeoutMs?: number;
+      /** Max elapsed ms from question detection to still allow sending a Gemini reply (default: 18000ms). */
+      maxGeminiReplyWindowMs?: number;
       /** Async delay in ms before sending a minigame answer so SótanoBot's collector is ready (default: 1000ms). */
       answerDelayMs?: number;
       /** Retention window in ms for `lastQuestionByChannel` (default: 30000ms, minimum 25000ms). */
@@ -208,6 +226,10 @@ export class MinigameAutoResponder extends EventEmitter {
     this.mongoPersistence = options.mongoPersistence;
     this.geminiSolver = options.geminiSolver ?? solveMinigameWithGeminiDetailed;
     this.geminiTimeoutMs = options.geminiTimeoutMs ?? DEFAULT_GEMINI_TIMEOUT_MS;
+    this.maxGeminiReplyWindowMs = Math.max(
+      1_000,
+      options.maxGeminiReplyWindowMs ?? MAX_GEMINI_REPLY_WINDOW_MS,
+    );
     this.answerDelayMs = Math.max(0, options.answerDelayMs ?? DEFAULT_MINIGAME_ANSWER_DELAY_MS);
     this.lastQuestionTtlMs = Math.max(
       MIN_LAST_QUESTION_TTL_MS,
@@ -229,6 +251,20 @@ export class MinigameAutoResponder extends EventEmitter {
   hasActiveInFlightForChannel(channelId: string): boolean {
     if (!channelId) return false;
     return (this.inFlightChannels.get(channelId) ?? 0) > 0;
+  }
+
+  private getChannelRoundGeneration(channelId: string): number {
+    if (!channelId) return 0;
+    return this.roundGenerationByChannel.get(channelId) ?? 0;
+  }
+
+  /**
+   * Advances the channel round generation whenever a minigame ends or times out,
+   * immediately invalidating any late in-flight Gemini answers for that channel.
+   */
+  markChannelRoundClosed(channelId: string): void {
+    if (!channelId) return;
+    this.roundGenerationByChannel.set(channelId, this.getChannelRoundGeneration(channelId) + 1);
   }
 
   private pruneExpiredChannelQuestions(now: number = Date.now()): void {
@@ -335,6 +371,9 @@ export class MinigameAutoResponder extends EventEmitter {
     // execute ONLY passive auto-learning and return immediately — NEVER answer a finished round,
     // even when SótanoBot edits (`MESSAGE_UPDATE`) the original question embed with the result.
     if (isMinigameResultMessage(rawText)) {
+      if (message.channelId) {
+        this.markChannelRoundClosed(message.channelId);
+      }
       const officialAnswer = extractOfficialAnswerFromResult(rawText);
       const lastQuestion = message.channelId
         ? this.getLastQuestionForChannel(message.channelId)
@@ -588,6 +627,21 @@ export class MinigameAutoResponder extends EventEmitter {
       }
 
       this.inFlightGeminiKeys.add(geminiLockKey);
+      const questionDetectedAt = Date.now();
+      const startRoundGeneration = this.getChannelRoundGeneration(trackedChannelId);
+      const checkStaleGemini = (): string | null => {
+        if (this.getChannelRoundGeneration(trackedChannelId) !== startRoundGeneration) {
+          return 'ronda ya finalizada/cerrada';
+        }
+        const elapsedMs = Date.now() - questionDetectedAt;
+        if (elapsedMs > this.maxGeminiReplyWindowMs) {
+          return `${Math.round(elapsedMs / 1000)}s superó el límite de ${Math.round(
+            this.maxGeminiReplyWindowMs / 1000,
+          )}s`;
+        }
+        return null;
+      };
+
       try {
         const enabledButtons = context.interactionHelper.findEnabledButtons(message);
         const buttonOptions = enabledButtons
@@ -602,6 +656,62 @@ export class MinigameAutoResponder extends EventEmitter {
         });
 
         if (geminiResult.answer) {
+          const staleReason = checkStaleGemini();
+          const roundWasClosed =
+            this.getChannelRoundGeneration(trackedChannelId) !== startRoundGeneration;
+
+          if (staleReason) {
+            context.logger.warn(
+              `[minigames:${effectiveType}] Respuesta tardía de Gemini descartada ("${geminiResult.answer}"): ${staleReason}.`,
+              {
+                minigameType: effectiveType,
+                question: compactQuestion,
+                answer: geminiResult.answer,
+                staleReason,
+                discarded: true,
+              },
+            );
+            // Save to cache/MongoDB only if the round wasn't already closed & auto-learned with official answer
+            if (!roundWasClosed) {
+              try {
+                if (this.customDictionary) {
+                  this.customDictionary[effectiveType][compactQuestion] = geminiResult.answer;
+                } else {
+                  await this.dictionaryStore.upsertEntry(
+                    effectiveType,
+                    compactQuestion,
+                    geminiResult.answer,
+                  );
+                }
+              } catch {
+                // Non-fatal
+              }
+              try {
+                const existingDb = await this.mongoPersistence?.findMinigameEntry(
+                  effectiveType,
+                  compactQuestion,
+                );
+                if (!existingDb) {
+                  await this.mongoPersistence?.persistMinigameEntry(
+                    effectiveType,
+                    compactQuestion,
+                    geminiResult.answer,
+                    undefined,
+                    'gemini',
+                  );
+                }
+              } catch {
+                // Non-fatal
+              }
+            }
+            return {
+              detected: true,
+              type: effectiveType,
+              answered: false,
+              skippedReason: 'stale-gemini',
+            };
+          }
+
           this.rememberBounded(this.answeredMessageKeys, dedupKey);
           const delivered = await this.deliverAnswer({
             type: effectiveType,
@@ -612,7 +722,12 @@ export class MinigameAutoResponder extends EventEmitter {
             eventType,
             message,
             context,
+            abortIfStale: checkStaleGemini,
           });
+
+          if (!delivered.answered) {
+            return delivered;
+          }
 
           // Automatically cache in memory/disk AND MongoDB with source: "gemini"
           try {
@@ -777,13 +892,36 @@ export class MinigameAutoResponder extends EventEmitter {
     eventType: 'MESSAGE_CREATE' | 'MESSAGE_UPDATE';
     message: BotMessage;
     context: CommandContext;
+    abortIfStale?: () => string | null;
   }): Promise<MinigameHandleResult> {
-    const { type, answer, matchedKey, matchMode, answerSource, eventType, message, context } =
-      params;
+    const {
+      type,
+      answer,
+      matchedKey,
+      matchMode,
+      answerSource,
+      eventType,
+      message,
+      context,
+      abortIfStale,
+    } = params;
     // Always wait asynchronously (default 1000ms) before sending any minigame answer
     // so SótanoBot has already opened its message collector, without blocking the 5s command loop.
     if (this.answerDelayMs > 0) {
       await new Promise<void>((resolve) => setTimeout(resolve, this.answerDelayMs));
+    }
+
+    const staleAfterDelay = abortIfStale?.();
+    if (staleAfterDelay) {
+      context.logger.warn(
+        `[minigames:${type}] Envío cancelado tras delay ("${answer}"): ${staleAfterDelay}.`,
+      );
+      return {
+        detected: true,
+        type,
+        answered: false,
+        skippedReason: 'stale-gemini',
+      };
     }
 
     const enabledButtons = context.interactionHelper.findEnabledButtons(message);

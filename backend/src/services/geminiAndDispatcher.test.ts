@@ -784,9 +784,9 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
     });
     const schedule = new ScheduleStateStore();
 
-    expect(INITIAL_MINIGAME_SEED).toHaveLength(29);
+    expect(INITIAL_MINIGAME_SEED).toHaveLength(34);
 
-    // Boot #1 -> inserts all 29 seed entries
+    // Boot #1 -> inserts all 34 seed entries
     const boot1 = await mongoPersistence.hydrateAll({
       repository: repo,
       userAuthStore,
@@ -797,8 +797,8 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
     });
     await mongoPersistence.flush();
 
-    expect(boot1.minigamesLoaded).toBe(29);
-    expect(entries).toHaveLength(29);
+    expect(boot1.minigamesLoaded).toBe(34);
+    expect(entries).toHaveLength(34);
     expect(dictStore.getCategory('pelicula')[INITIAL_MINIGAME_SEED[0]!.question]).toBe('Avatar');
     expect(dictStore.getCategory('trivia')['¿Quién compuso la Novena Sinfonía?']).toBe(
       'Ludwig van Beethoven',
@@ -808,8 +808,14 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
     expect(dictStore.getCategory('emoji')['🦖 🏝️ 🧬 🚙']).toBe('Jurassic Park');
     expect(dictStore.getCategory('emoji')['🏐 🐦‍⬛ 🧡 🤾‍♂️']).toBe('Haikyuu');
     expect(dictStore.getCategory('emoji')['🎸 💀 🌼 🇲🇽']).toBe('Coco');
+    expect(dictStore.getCategory('emoji')['🧱 🗡️ 🐎 💀']).toBe('Shingeki No Kyojin');
+    expect(
+      dictStore.getCategory('anime')[
+        "Un joven sin poderes hereda el don 'One For All' para entrar a la academia de héroes U.A."
+      ],
+    ).toBe('Boku No Hero Academia');
 
-    // Boot #2 -> must NOT create duplicates (still exactly 29 entries!)
+    // Boot #2 -> must NOT create duplicates (still exactly 34 entries!)
     const boot2 = await mongoPersistence.hydrateAll({
       repository: repo,
       userAuthStore,
@@ -820,8 +826,8 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
     });
     await mongoPersistence.flush();
 
-    expect(boot2.minigamesLoaded).toBe(29);
-    expect(entries).toHaveLength(29);
+    expect(boot2.minigamesLoaded).toBe(34);
+    expect(entries).toHaveLength(34);
   });
 
   it('6) E2E through DiscordAccountEngine: answers plain-text SótanoBot trivia "🌍 Trivia de Cultura General\\nPregunta: ¿Quién pintó La última cena?" instantaneously via REST without 5s wait or typing delay, and solves+caches unknown question with Gemini without race conditions', async () => {

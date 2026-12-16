@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { sotanoApi } from '../api';
+import { resolveWsUrl } from '../config/appConfig';
 import type {
   AccountEngineStatus,
   AppState,
@@ -306,8 +307,7 @@ export function useSotanoSocket(authToken: string | null): SotanoSocketState {
 
     const connect = () => {
       if (disposed) return;
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = `${protocol}//${window.location.host}/ws?token=${encodeURIComponent(authToken)}`;
+      const url = resolveWsUrl(authToken);
 
       try {
         ws = new WebSocket(url);

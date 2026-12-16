@@ -19,9 +19,11 @@ import { Toaster, toast } from 'sonner';
 import {
   clearAllClientSessionStorage,
   getStoredAuthToken,
+  hydrateStoredAuthToken,
   setStoredAuthToken,
   sotanoApi,
 } from './api';
+import { getPersonalAppConfig, hydrateNativeServerUrl } from './config/appConfig';
 import { MoneyProgressBar } from './components/MoneyProgressBar';
 import { Badge } from './components/ui/badge';
 import { Button } from './components/ui/button';
@@ -114,29 +116,52 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    void sotanoApi
-      .getAuthMe()
-      .then((res) => {
+    void (async () => {
+      try {
+        await hydrateNativeServerUrl();
+        await hydrateStoredAuthToken();
+
+        const res = await sotanoApi.getAuthMe();
         if (!active) return;
         setHasUsers(res.hasUsers);
+
         if (res.authenticated && res.user) {
           setAuthUser(res.user);
           setAuthToken(getStoredAuthToken());
-        } else {
-          setStoredAuthToken(null);
-          setAuthToken(null);
-          setAuthUser(null);
+          return;
         }
-      })
-      .catch(() => {
+
+        // Personal APK auto-login when credentials are configured locally in `personalAppConfig.ts`
+        const autoLogin = getPersonalAppConfig().AUTO_LOGIN;
+        if (autoLogin?.enabled && autoLogin.username?.trim() && autoLogin.password) {
+          try {
+            const logged = await sotanoApi.login({
+              username: autoLogin.username.trim(),
+              password: autoLogin.password,
+            });
+            if (!active) return;
+            setStoredAuthToken(logged.token);
+            setAuthToken(logged.token);
+            setAuthUser(logged.user);
+            setHasUsers(true);
+            return;
+          } catch {
+            // Fall through cleanly to manual login screen if credentials/network fail
+          }
+        }
+
+        setStoredAuthToken(null);
+        setAuthToken(null);
+        setAuthUser(null);
+      } catch {
         if (!active) return;
         setStoredAuthToken(null);
         setAuthToken(null);
         setAuthUser(null);
-      })
-      .finally(() => {
+      } finally {
         if (active) setAuthChecking(false);
-      });
+      }
+    })();
     return () => {
       active = false;
     };

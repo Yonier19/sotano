@@ -21,21 +21,36 @@ function normalizeForFilter(text: string): string {
 }
 
 /**
- * Extracts the official answer from a SótanoBot result message matching `Era <respuesta>.`
- * or `Era <respuesta> (+...)`, e.g.:
+ * Extracts the official answer from a SótanoBot result message (case-insensitive), matching:
  * - `⏰ Tiempo agotado. Era Homero.` -> `Homero`
+ * - `❌ Incorrecto. La película era Coco.` -> `Coco`
  * - `❌ Incorrecto. Era Leonardo Da Vinci.` -> `Leonardo Da Vinci`
- * - `❌ Fallaste. Era Hunter X Hunter.` -> `Hunter X Hunter`
+ * - `❌ Fallaste. El anime era Hunter X Hunter.` -> `Hunter X Hunter`
  * - `🎉 ¡Excelente ...! Era Jurassic Park (+5,211 Sotcoins).` -> `Jurassic Park`
  * - `Era Mercurio (+` -> `Mercurio`
  */
 export function extractOfficialAnswerFromResult(rawText: string): string | null {
   if (!rawText || !rawText.trim()) return null;
   const clean = stripSotanoMarkdown(rawText);
+  const norm = normalizeForFilter(clean);
+
+  // Never treat a trivia/minigame question containing the Spanish word "era" (e.g. "¿En qué era...")
+  // as an official result unless a clear result banner is also present.
+  const hasResultSignal =
+    /\b(tiempo\s+agotado|se\s+acabo\s+el\s+tiempo|tiempo\s+terminado|incorrecto|fallaste|excelente|acertaste|correcto|nadie\s+acerto|la\s+respuesta\s+era|la\s+pelicula\s+era|el\s+anime\s+era)\b/i.test(
+      norm,
+    );
+  const looksLikeOpenQuestion =
+    (/[¿?]/.test(clean) || /\b(?:pregunta|pista)\s*:/i.test(norm)) && !hasResultSignal;
+  if (looksLikeOpenQuestion) {
+    return null;
+  }
 
   const match =
-    clean.match(/(?:^|[.!?:,;¡¿—–\-⏰❌🎉🏆✅\n]\s*)(?:la\s+respuesta\s+)?era\s+([^\r\n]+)/i) ??
-    clean.match(/\bla\s+respuesta\s+era\s+([^\r\n]+)/i);
+    (hasResultSignal ? clean.match(/\bera\s+([^.(\r\n]+)/i) : null) ??
+    clean.match(
+      /(?:^|[.!?:,;¡¿—–\-⏰❌🎉🏆✅\n]\s*)(?:(?:la\s+)?(?:respuesta|pel[ií]cula|serie|canci[oó]n|palabra|frase|obra)|(?:el\s+)?(?:anime|personaje|emoji|juego|pa[ií]s|planeta|elemento|autor|artista))?\s*\bera\s+([^.(\r\n]+)/i,
+    );
   if (!match?.[1]) return null;
 
   let extracted = match[1].trim();

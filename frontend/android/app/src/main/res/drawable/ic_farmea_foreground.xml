@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Elevated Nekotina Dark Card -->
+    <path
+        android:fillColor="#1A162B"
+        android:pathData="M30,22 L78,22 A8,8 0 0,1 86,30 L86,78 A8,8 0 0,1 78,86 L30,86 A8,8 0 0,1 22,78 L22,30 A8,8 0 0,1 30,22 Z" />
+
+    <!-- Neon Rose Outer Ring Accent -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF477E"
+        android:strokeWidth="2.4"
+        android:pathData="M31,24 L77,24 A7,7 0 0,1 84,31 L84,77 A7,7 0 0,1 77,84 L31,84 A7,7 0 0,1 24,77 L24,31 A7,7 0 0,1 31,24 Z" />
+
+    <!-- Bold Farmea "F" Monogram -->
+    <path
+        android:fillColor="#F4F0FF"
+        android:pathData="M38,34 L70,34 L70,42 L47,42 L47,51 L65,51 L65,59 L47,59 L47,74 L38,74 Z" />
+
+    <!-- Neon Cyan Accent Bar & Dot -->
+    <path
+        android:fillColor="#00F5D4"
+        android:pathData="M56,67 L70,67 A3,3 0 0,1 73,70 L73,71 A3,3 0 0,1 70,74 L56,74 A3,3 0 0,1 53,71 L53,70 A3,3 0 0,1 56,67 Z" />
+    <path
+        android:fillColor="#FF477E"
+        android:pathData="M71,36 A4,4 0 1,0 71,44 A4,4 0 1,0 71,36 Z" />
+</vector>

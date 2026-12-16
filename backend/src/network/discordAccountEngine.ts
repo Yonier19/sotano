@@ -14,7 +14,12 @@ import {
   DEFAULT_SOTANO_WORK_INTERVAL_SEC,
   SOTANO_WORK_COMMAND_ID,
 } from '../commands/sotano-work/sotanoWorkCommand.js';
-import { MinigameAutoResponder } from '../commands/minigames/minigameCommand.js';
+import {
+  ACTIVE_MINIGAME_LOCK_TTL_MS,
+  MINIGAME_COMMAND_ID_BY_TYPE,
+  MinigameAutoResponder,
+  isMinigameCommandId,
+} from '../commands/minigames/minigameCommand.js';
 import {
   createCommandContext,
   createCommandLogger,
@@ -161,6 +166,10 @@ export class DiscordAccountEngine {
   private readonly inFlightCommands = new Set<string>();
   private readonly inFlightByChannel = new Map<string, Set<string>>();
   private readonly channelQuietUntil = new Map<string, number>();
+  private readonly activeMinigameByChannel = new Map<
+    string,
+    { commandId: string; startedAt: number; expiresAt: number }
+  >();
   private readonly lastSentCommandByChannel = new Map<
     string,
     { commandId: string; commandText: string; sentAt: number }
@@ -310,6 +319,7 @@ export class DiscordAccountEngine {
     this.inFlightCommands.clear();
     this.inFlightByChannel.clear();
     this.channelQuietUntil.clear();
+    this.activeMinigameByChannel.clear();
     this.lastSentCommandByChannel.clear();
     this.readyQueue.length = 0;
 
@@ -418,6 +428,36 @@ export class DiscordAccountEngine {
     }
   }
 
+  private markActiveMinigame(channelId: string, commandId: string): void {
+    if (!channelId) return;
+    const now = Date.now();
+    this.activeMinigameByChannel.set(channelId, {
+      commandId,
+      startedAt: now,
+      expiresAt: now + ACTIVE_MINIGAME_LOCK_TTL_MS,
+    });
+  }
+
+  private releaseActiveMinigame(channelId: string): void {
+    if (!channelId) return;
+    this.activeMinigameByChannel.delete(channelId);
+  }
+
+  /**
+   * Returns true while a minigame (`*trivia`, `*emoji`, `*pelicula`, `*anime`) is active in `channelId`
+   * (until SótanoBot sends its result banner or the 20-second round TTL expires).
+   */
+  hasActiveMinigameInChannel(channelId: string): boolean {
+    if (!channelId) return false;
+    const active = this.activeMinigameByChannel.get(channelId);
+    if (!active) return false;
+    if (Date.now() >= active.expiresAt) {
+      this.activeMinigameByChannel.delete(channelId);
+      return false;
+    }
+    return true;
+  }
+
   /**
    * Returns true while a previous command in `channelId` is still waiting for a bot response,
    * clicking interactive buttons, waiting the 1000ms minigame reply delay, or settling its answer.
@@ -467,6 +507,11 @@ export class DiscordAccountEngine {
       const targetChannelId = candidateCmd
         ? resolveAccountCommand(profile, candidateCmd).channelId
         : profile.channelId;
+
+      if (isMinigameCommandId(candidateId) && this.hasActiveMinigameInChannel(targetChannelId)) {
+        // Exclusive 1-minigame-at-a-time lock per channel until SótanoBot finishes or 20s expires
+        continue;
+      }
 
       if (this.isChannelAwaitingResponse(targetChannelId)) {
         // Keep candidate queued until the previous command in this channel finishes its response
@@ -776,6 +821,16 @@ export class DiscordAccountEngine {
       const rawMinigameText = extractMinigameRawText(message);
       if (rawMinigameText && isMinigameResultMessage(rawMinigameText)) {
         this.channelQuietUntil.delete(message.channelId);
+        this.releaseActiveMinigame(message.channelId);
+        this.minigameResponder.markChannelRoundClosed(message.channelId);
+      } else {
+        const parsedPrompt = parseSotanoMinigameMessage(message);
+        if (parsedPrompt && message.channelId) {
+          this.markActiveMinigame(
+            message.channelId,
+            MINIGAME_COMMAND_ID_BY_TYPE[parsedPrompt.category],
+          );
+        }
       }
       const isSotanoMinigameText =
         parseSotanoMinigameMessage(message) !== null ||
@@ -881,25 +936,39 @@ export class DiscordAccountEngine {
     const rawIncomingText = extractMinigameRawText(message);
     const sotanoCooldownMs = rawIncomingText ? parseSotanoCooldownMs(rawIncomingText) : null;
     if (sotanoCooldownMs !== null && message.channelId) {
+      const activeInChannel = Array.from(this.inFlightByChannel.get(message.channelId) ?? []);
+      const inFlightEcoId = activeInChannel.find(
+        (id) => id === SOTANO_WORK_COMMAND_ID || id === SOTANO_COFRE_COMMAND_ID,
+      );
       const lastCmd = this.lastSentCommandByChannel.get(message.channelId);
-      if (lastCmd && Date.now() - lastCmd.sentAt <= 60_000) {
+      const targetCommandId =
+        inFlightEcoId ??
+        (lastCmd && Date.now() - lastCmd.sentAt <= 60_000 ? lastCmd.commandId : null);
+      const targetCommandText =
+        inFlightEcoId === SOTANO_WORK_COMMAND_ID
+          ? '*work'
+          : inFlightEcoId === SOTANO_COFRE_COMMAND_ID
+            ? '*cofre'
+            : (lastCmd?.commandText ?? targetCommandId ?? '');
+
+      if (targetCommandId) {
         const nowMs = Date.now();
         const nextRunAt = nowMs + sotanoCooldownMs;
         const waitSec = Math.round(sotanoCooldownMs / 1000);
         this.deps.scheduleStateStore.recordExecutionOutcome({
           accountId: this.accountId,
-          commandId: lastCmd.commandId,
+          commandId: targetCommandId,
           executedAt: nowMs,
           success: true,
           status: 'cooldown',
           reason: `Cooldown real SótanoBot: reprogramado en ${waitSec}s`,
           nextRunAt,
         });
-        this.scheduleCommandAtTimestamp(lastCmd.commandId, nextRunAt, lastCmd.commandText, true);
+        this.scheduleCommandAtTimestamp(targetCommandId, nextRunAt, targetCommandText, true);
         this.getLogger('scheduler').warn(
-          `⏳ Cooldown real de SótanoBot para ${lastCmd.commandText}: reprogramado en ${waitSec}s.`,
+          `⏳ Cooldown real de SótanoBot para ${targetCommandText}: reprogramado en ${waitSec}s.`,
           {
-            commandId: lastCmd.commandId,
+            commandId: targetCommandId,
             cooldownMs: sotanoCooldownMs,
             nextRunAt,
           },
@@ -1320,6 +1389,9 @@ export class DiscordAccountEngine {
 
     this.inFlightCommands.add(commandId);
     this.markChannelCommandStart(resolved.channelId, commandId);
+    if (isMinigameCommandId(command.id) && resolved.channelId && !this.isDryRun()) {
+      this.markActiveMinigame(resolved.channelId, command.id);
+    }
     if (resolved.channelId) {
       this.lastSentCommandByChannel.set(resolved.channelId, {
         commandId: command.id,
@@ -1348,6 +1420,15 @@ export class DiscordAccountEngine {
           }, this.commandExecutionTimeoutMs);
         }),
       ]);
+
+      // Release active minigame lock immediately if command hit cooldown or errored (no active round)
+      if (
+        isMinigameCommandId(command.id) &&
+        resolved.channelId &&
+        (result.status === 'cooldown' || result.status === 'error' || result.metadata?.timedOut === true)
+      ) {
+        this.releaseActiveMinigame(resolved.channelId);
+      }
 
       // After answering a live minigame, allow a brief settle window (released early on result message)
       // so SótanoBot registers the answer cleanly before the next command enters the same channel.

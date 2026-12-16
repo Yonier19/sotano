@@ -1,7 +1,13 @@
 import { useState, type FormEvent } from 'react';
-import { KeyRound, Lock, LogIn, ShieldCheck, UserPlus } from 'lucide-react';
+import { Globe, KeyRound, Lock, LogIn, ShieldCheck, UserPlus } from 'lucide-react';
 import { toast } from 'sonner';
 import { setStoredAuthToken, sotanoApi } from '../api';
+import {
+  getActiveApiBaseUrl,
+  getPersonalAppConfig,
+  isNativeCapacitorApp,
+  setCustomServerUrl,
+} from '../config/appConfig';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
@@ -21,6 +27,17 @@ export function LoginPage({ hasUsers, onAuthenticated }: LoginPageProps) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const nativeApp = isNativeCapacitorApp();
+  const [showServerConfig, setShowServerConfig] = useState(nativeApp);
+  const [serverUrlDraft, setServerUrlDraft] = useState(
+    () => getActiveApiBaseUrl() || getPersonalAppConfig().API_BASE_URL,
+  );
+
+  const handleSaveServerUrl = async () => {
+    const saved = await setCustomServerUrl(serverUrlDraft);
+    setServerUrlDraft(saved);
+    toast.success(`Servidor configurado: ${saved}`);
+  };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -164,6 +181,51 @@ export function LoginPage({ hasUsers, onAuthenticated }: LoginPageProps) {
                 </Button>
               </form>
             </Tabs>
+
+            <div className="mt-4 border-t border-white/10 pt-3">
+              <button
+                type="button"
+                onClick={() => setShowServerConfig((v) => !v)}
+                className="flex w-full items-center justify-between text-[11px] text-[#A699C9] transition-colors hover:text-[#00F5D4]"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <Globe className="h-3.5 w-3.5 text-[#00F5D4]" />
+                  Servidor remoto (Render / Local)
+                </span>
+                <span className="font-mono text-[10px] text-[#00F5D4]/85">
+                  {showServerConfig ? 'Ocultar' : 'Configurar'}
+                </span>
+              </button>
+
+              {showServerConfig && (
+                <div className="mt-2.5 space-y-2 rounded-lg border border-white/10 bg-[#0F0C1B]/80 p-2.5">
+                  <Label htmlFor="login-server-url" className="text-[11px] text-[#A699C9]">
+                    URL del backend Farmea (Render o LAN)
+                  </Label>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      id="login-server-url"
+                      type="url"
+                      placeholder="https://farmea.onrender.com"
+                      value={serverUrlDraft}
+                      onChange={(e) => setServerUrlDraft(e.target.value)}
+                      className="h-8 text-xs font-mono"
+                    />
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => void handleSaveServerUrl()}
+                    >
+                      Guardar
+                    </Button>
+                  </div>
+                  <p className="text-[10px] text-[#8778B0]">
+                    WebSocket (`/ws`) y MongoDB Atlas se sincronizan automáticamente con este servidor.
+                  </p>
+                </div>
+              )}
+            </div>
           </CardContent>
         </Card>
       </div>
