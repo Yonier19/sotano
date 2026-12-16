@@ -36,6 +36,7 @@ export const BUILTIN_MINIGAMES: BuiltinMinigamesMap = {
     '¿Cuál es el país más pequeño del mundo?': 'Ciudad del Vaticano',
     '¿Qué órgano del cuerpo humano produce la insulina?': 'Páncreas',
     '¿Quién escribió Romeo y Julieta?': 'William Shakespeare',
+    '¿Cuál es el océano más grande de la Tierra?': 'Océano Pacífico',
   },
   pelicula: {
     'Un ex-marine parapléjico controla un cuerpo biológico azul en el planeta Pandora.': 'Avatar',
@@ -67,6 +68,12 @@ export const BUILTIN_MINIGAMES: BuiltinMinigamesMap = {
       'Terminator',
     'El físico J. Robert Oppenheimer lidera el Proyecto Manhattan para desarrollar la primera bomba atómica.':
       'Oppenheimer',
+    'Una familia de superhéroes retirados debe volver a la acción contra un villano con tecnología avanzada.':
+      'Los Increíbles',
+    'Un auto de carreras arrogante queda atrapado en un pequeño pueblo de la Ruta 66 llamado Radiador Springs.':
+      'Cars',
+    'Un estudiante obtiene poderes arácnidos tras ser mordido por una araña genéticamente alterada.':
+      'Spider-Man',
   },
   anime: {
     'Dos hermanos alquimistas buscan la Piedra Filosofal tras perder partes de sus cuerpos.':
@@ -97,6 +104,10 @@ export const BUILTIN_MINIGAMES: BuiltinMinigamesMap = {
       'Tokyo Ghoul',
     'Una chica que cree en fantasmas y un chico que cree en alienígenas se enfrentan a fenómenos paranormales.':
       'Dandadan',
+    'Delincuentes juveniles viajan en el tiempo para salvar a una chica de una peligrosa pandilla.':
+      'Tokyo Revengers',
+    'Un mago de fuego con bufanda blanca y su gato azul buscan a un dragón llamado Igneel.':
+      'Fairy Tail',
   },
   emoji: {
     '🦇 🚗 🃏 🌃': 'Batman',
@@ -108,6 +119,7 @@ export const BUILTIN_MINIGAMES: BuiltinMinigamesMap = {
     '⚡ 👓 🧙‍♂️ 🧹': 'Harry Potter',
     '🐼 🥟 🥋 🐉': 'Kung Fu Panda',
     '🧪 🪨 🚀 🥬': 'Dr. Stone',
+    '🐠 🌊 🦈 🦷': 'Buscando a Nemo',
   },
 };
 

@@ -784,9 +784,9 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
     });
     const schedule = new ScheduleStateStore();
 
-    expect(INITIAL_MINIGAME_SEED).toHaveLength(59);
+    expect(INITIAL_MINIGAME_SEED).toHaveLength(66);
 
-    // Boot #1 -> inserts all 59 seed entries
+    // Boot #1 -> inserts all 66 seed entries
     const boot1 = await mongoPersistence.hydrateAll({
       repository: repo,
       userAuthStore,
@@ -797,8 +797,8 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
     });
     await mongoPersistence.flush();
 
-    expect(boot1.minigamesLoaded).toBe(59);
-    expect(entries).toHaveLength(59);
+    expect(boot1.minigamesLoaded).toBe(66);
+    expect(entries).toHaveLength(66);
     expect(dictStore.getCategory('pelicula')[INITIAL_MINIGAME_SEED[0]!.question]).toBe('Avatar');
     expect(dictStore.getCategory('trivia')['¿Quién compuso la Novena Sinfonía?']).toBe(
       'Ludwig van Beethoven',
@@ -808,6 +808,9 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
     );
     expect(dictStore.getCategory('trivia')['¿Qué órgano del cuerpo humano produce la insulina?']).toBe(
       'Páncreas',
+    );
+    expect(dictStore.getCategory('trivia')['¿Cuál es el océano más grande de la Tierra?']).toBe(
+      'Océano Pacífico',
     );
     expect(dictStore.getCategory('trivia')['¿Quién es el autor de La Odisea?']).toBe('Homero');
     expect(dictStore.getCategory('trivia')['¿Quién pintó el Guernica?']).toBe('Pablo Picasso');
@@ -819,13 +822,14 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
     expect(dictStore.getCategory('emoji')['⚡ 👓 🧙‍♂️ 🧹']).toBe('Harry Potter');
     expect(dictStore.getCategory('emoji')['🐼 🥟 🥋 🐉']).toBe('Kung Fu Panda');
     expect(dictStore.getCategory('emoji')['🧪 🪨 🚀 🥬']).toBe('Dr. Stone');
+    expect(dictStore.getCategory('emoji')['🐠 🌊 🦈 🦷']).toBe('Buscando a Nemo');
     expect(
       dictStore.getCategory('anime')[
         "Un joven sin poderes hereda el don 'One For All' para entrar a la academia de héroes U.A."
       ],
     ).toBe('Boku No Hero Academia');
 
-    // Boot #2 -> must NOT create duplicates (still exactly 59 entries!)
+    // Boot #2 -> must NOT create duplicates (still exactly 66 entries!)
     const boot2 = await mongoPersistence.hydrateAll({
       repository: repo,
       userAuthStore,
@@ -836,8 +840,8 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
     });
     await mongoPersistence.flush();
 
-    expect(boot2.minigamesLoaded).toBe(59);
-    expect(entries).toHaveLength(59);
+    expect(boot2.minigamesLoaded).toBe(66);
+    expect(entries).toHaveLength(66);
   });
 
   it('6) E2E through DiscordAccountEngine: answers plain-text SótanoBot trivia "🌍 Trivia de Cultura General\\nPregunta: ¿Quién pintó La última cena?" instantaneously via REST without 5s wait or typing delay, and solves+caches unknown question with Gemini without race conditions', async () => {
