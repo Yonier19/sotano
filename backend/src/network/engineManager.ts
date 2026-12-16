@@ -75,6 +75,7 @@ export class EngineManager extends EventEmitter {
   private readonly engines = new Map<string, DiscordAccountEngine>();
   private serviceRunning = false;
   private signalHandlersRegistered = false;
+  private syncChain: Promise<void> = Promise.resolve();
 
   constructor(deps: EngineManagerDeps) {
     super();
@@ -216,9 +217,21 @@ export class EngineManager extends EventEmitter {
 
   /**
    * Synchronizes active account engines with `repository.currentState`.
-   * Starts enabled accounts (not paused by captcha) and stops removed/disabled/paused accounts.
+   * Serialized through `syncChain` so concurrent calls never race to create duplicate engines or timers.
    */
   async syncWithState(options?: { forceBotTarget?: string; forceAll?: boolean }): Promise<void> {
+    const run = this.syncChain.then(
+      () => this.performSyncWithState(options),
+      () => this.performSyncWithState(options),
+    );
+    this.syncChain = run.catch(() => undefined);
+    return run;
+  }
+
+  private async performSyncWithState(options?: {
+    forceBotTarget?: string;
+    forceAll?: boolean;
+  }): Promise<void> {
     if (!this.serviceRunning) {
       this.emitStatus();
       return;

@@ -49,3 +49,53 @@
   font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
   font-variant-numeric: tabular-nums;
 }
+
+@keyframes money-shimmer {
+  0% {
+    transform: translateX(-120%) skewX(-20deg);
+  }
+  100% {
+    transform: translateX(260%) skewX(-20deg);
+  }
+}
+
+@keyframes money-float-up {
+  0% {
+    opacity: 0;
+    transform: translateY(6px) scale(0.92);
+  }
+  18% {
+    opacity: 1;
+    transform: translateY(0px) scale(1.04);
+  }
+  75% {
+    opacity: 1;
+    transform: translateY(-4px) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-10px) scale(0.96);
+  }
+}
+
+@keyframes money-glow-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 10px rgba(0, 245, 212, 0.25);
+  }
+  50% {
+    box-shadow: 0 0 22px rgba(0, 245, 212, 0.65), 0 0 32px rgba(255, 71, 126, 0.35);
+  }
+}
+
+.animate-money-shimmer {
+  animation: money-shimmer 2.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.animate-money-float-up {
+  animation: money-float-up 2.2s ease-out forwards;
+}
+
+.animate-money-glow {
+  animation: money-glow-pulse 0.9s ease-in-out 2;
+}

@@ -67,6 +67,68 @@ const EXPLICIT_IRRELEVANT_SOTANO_PATTERNS: readonly RegExp[] = [
 const CORRECTO_WITHOUT_ERA_PATTERN = /(?:^|[\s✅🎉🏆])¡\s*correcto\b|(?:^|[\s✅🎉🏆])correcto!/i;
 
 /**
+ * Matches finished SótanoBot minigame result banners so we NEVER attempt to answer
+ * an edited or completed round (`MESSAGE_UPDATE` / `MESSAGE_CREATE`).
+ */
+const FINISHED_MINIGAME_RESULT_PATTERN =
+  /\b(tiempo\s+agotado|se\s+acabo\s+el\s+tiempo|tiempo\s+terminado|excelente|acertaste|correcto|incorrecto|fallaste)\b/i;
+
+export function isFinishedMinigameResultText(rawText: string): boolean {
+  if (!rawText || !rawText.trim()) return false;
+  if (extractOfficialAnswerFromResult(rawText) !== null) {
+    return true;
+  }
+  const norm = normalizeForFilter(rawText);
+  if (!norm) return false;
+  return FINISHED_MINIGAME_RESULT_PATTERN.test(norm);
+}
+
+/**
+ * Parses SótanoBot cooldown responses such as:
+ * `⏳ @Yonier, debes esperar 4m 34s para volver a usar este comando`
+ * `⏳ @User debes esperar 45s para volver a usar este comando`
+ * `⏳ @User, debes esperar 1h 2m 10s para volver a usar este comando`
+ *
+ * Returns remaining milliseconds with a +3 second safety margin:
+ * `(hours * 3600 + minutes * 60 + seconds + 3) * 1000` (i.e. `(X * 60 + Y + 3) * 1000` for `Xm Ys`).
+ */
+export function parseSotanoCooldownMs(rawText: string): number | null {
+  if (!rawText || !rawText.trim()) return null;
+  const norm = normalizeForFilter(rawText);
+  if (!norm) return null;
+
+  const phraseMatch = norm.match(
+    /debes\s+esperar\s+([^.\n]+?)(?:\s+para\s+volver\s+a\s+usar|\s+para\s+usar|\s+antes\s+de|$)/i,
+  );
+  if (!phraseMatch?.[1]) return null;
+
+  const durationChunk = phraseMatch[1];
+  let totalSec = 0;
+  let matched = false;
+
+  const unitRegex =
+    /(\d+)\s*(?:(h|hr|hrs|hora|horas)|(m|min|mins|minuto|minutos)|(s|sec|secs|seg|segs|segundo|segundos))\b/gi;
+  let m: RegExpExecArray | null;
+  while ((m = unitRegex.exec(durationChunk)) !== null) {
+    const val = Number(m[1]);
+    if (!Number.isFinite(val) || val < 0) continue;
+    if (m[2]) {
+      totalSec += val * 3600;
+      matched = true;
+    } else if (m[3]) {
+      totalSec += val * 60;
+      matched = true;
+    } else if (m[4]) {
+      totalSec += val;
+      matched = true;
+    }
+  }
+
+  if (!matched || totalSec <= 0) return null;
+  return (totalSec + 3) * 1000;
+}
+
+/**
  * Returns `true` if `rawText` matches an explicit SótanoBot economy / non-minigame response
  * (e.g. `trabajaste en EL SÓTANO`, `Cofre Misterioso`, `Guardaste`, `Retiraste`,
  * `Finanzas de`, `Sacaste`, `recompensa diaria`, `¡Correcto` without `Era ...`,

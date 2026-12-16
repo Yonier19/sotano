@@ -10,11 +10,20 @@ import {
 } from '../../data/minigamesData.js';
 import {
   extractOfficialAnswerFromResult,
+  isFinishedMinigameResultText,
   isIrrelevantSotanoText,
+  parseSotanoCooldownMs,
   stripSotanoMarkdown,
 } from './sotanoMessageFilter.js';
 
-export { BUILTIN_MINIGAMES, BUILTIN_MINIGAME_LIST, extractOfficialAnswerFromResult, isIrrelevantSotanoText };
+export {
+  BUILTIN_MINIGAMES,
+  BUILTIN_MINIGAME_LIST,
+  extractOfficialAnswerFromResult,
+  isFinishedMinigameResultText,
+  isIrrelevantSotanoText,
+  parseSotanoCooldownMs,
+};
 
 export type MinigameType = 'trivia' | 'emoji' | 'pelicula' | 'anime';
 
@@ -369,9 +378,22 @@ export function parseSotanoMinigameMessage(
 
   if (isPelicula || isAnime) {
     const category: MinigameType = isPelicula ? 'pelicula' : 'anime';
-    const pistaMatch = clean.match(/(?:🔎\s*)?pista\s*:+\s*([\s\S]+)/i);
+    const pistaMatch = clean.match(/(?:🔎\s*)?(?:pista|sinopsis|descripci[oó]n)\s*:+\s*([\s\S]+)/i);
     if (pistaMatch?.[1]) {
       const extracted = trimTrailingPromptFooter(pistaMatch[1]);
+      if (extracted) return { category, question: extracted };
+    }
+    const lines = clean
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const headerIdx = lines.findIndex((l) =>
+      (isPelicula ? /adivina\s+la\s+pelicula/i : /adivina\s+el\s+anime/i).test(
+        normalizeMinigameText(l),
+      ),
+    );
+    if (headerIdx >= 0 && headerIdx + 1 < lines.length) {
+      const extracted = trimTrailingPromptFooter(lines.slice(headerIdx + 1).join('\n'));
       if (extracted) return { category, question: extracted };
     }
   }
@@ -423,7 +445,7 @@ export function parseSotanoMinigameMessage(
  * (so we never try to answer or log finished rounds as missing questions).
  */
 export function isMinigameResultMessage(text: string): boolean {
-  if (extractOfficialAnswerFromResult(text) !== null) {
+  if (isFinishedMinigameResultText(text)) {
     return true;
   }
   const normalized = normalizeMinigameText(text);

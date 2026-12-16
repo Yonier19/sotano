@@ -476,10 +476,10 @@ describe('Minijuegos Estáticos (*trivia, *emoji, *pelicula, *anime) & Interrupt
 
       const nextSotanoWork = scheduleStateStore.getNextRun('acc-master', 'sotano-work');
       expect(nextSotanoWork).not.toBeNull();
-      // Account override intervalSec is 45s -> rescheduled immediately at ~45s
+      // Account override of 45s is lifted to the 305s minimum for *work -> rescheduled immediately at ~305s
       const deltaMs = nextSotanoWork! - beforeOn;
-      expect(deltaMs).toBeGreaterThanOrEqual(43_000);
-      expect(deltaMs).toBeLessThanOrEqual(47_000);
+      expect(deltaMs).toBeGreaterThanOrEqual(303_000);
+      expect(deltaMs).toBeLessThanOrEqual(307_000);
 
       // Turn OFF Nekotina Master Switch -> clears mine dueTime while keeping Sotano active
       const nekoOffRes = await app.inject({

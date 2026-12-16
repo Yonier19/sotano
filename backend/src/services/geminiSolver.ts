@@ -1,12 +1,11 @@
 import { GoogleGenAI } from '@google/genai';
 import { normalizeMinigameText, type MinigameType } from '../commands/minigames/minigame-answers.js';
 
-export const GEMINI_MINIGAME_MODEL = 'gemini-3.5-flash-lite';
+export const GEMINI_MINIGAME_MODEL = 'gemini-2.5-flash';
 export const GEMINI_FALLBACK_MODELS: readonly string[] = [
-  'gemini-2.5-flash',
   'gemini-2.5-flash-lite',
 ];
-export const DEFAULT_GEMINI_TIMEOUT_MS = 10_000;
+export const DEFAULT_GEMINI_TIMEOUT_MS = 8_000;
 
 export interface GeminiMinigameSolveParams {
   category: MinigameType;
@@ -172,6 +171,9 @@ export async function solveMinigameWithGeminiDetailed(
             config: {
               temperature: 0.1,
               maxOutputTokens: 128,
+              ...(!params.client && modelName.startsWith('gemini-2.5-')
+                ? { thinkingConfig: { thinkingBudget: 0 } }
+                : {}),
             },
           });
           if (!params.client) {

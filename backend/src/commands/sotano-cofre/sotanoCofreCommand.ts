@@ -1,9 +1,10 @@
 import type { CommandContext } from '../../core/commandContext.js';
 import { BaseCommandModule, type CommandExecutionResult } from '../../core/commandModule.js';
 import type { BotCommand } from '../../data/models.js';
+import { parseSotanoCooldownMs } from '../minigames/sotanoMessageFilter.js';
 
 export const SOTANO_COFRE_COMMAND_ID = 'sotano-cofre';
-export const DEFAULT_SOTANO_COFRE_INTERVAL_SEC = 3600;
+export const DEFAULT_SOTANO_COFRE_INTERVAL_SEC = 305;
 
 export function parseSotanoCofreEarnings(text: string): number | null {
   const match = text.match(/encontr[oó]\s+([\d,]+)\s+Sotcoins/i);
@@ -45,7 +46,12 @@ export class SotanoCofreCommandModule extends BaseCommandModule {
     context.logger.info(`Ejecutando "${context.commandText}" (SótanoBotAPP)`);
     const response = await context.sendAndWait(context.commandText);
 
-    const cooldownSec = context.interactionHelper.detectCooldownSec(response);
+    const text = context.interactionHelper.messageText(response);
+    const sotanoCooldownMs = parseSotanoCooldownMs(text);
+    const cooldownSec =
+      sotanoCooldownMs !== null
+        ? Math.ceil(sotanoCooldownMs / 1000)
+        : context.interactionHelper.detectCooldownSec(response);
     if (cooldownSec !== null) {
       context.logger.warn(`*cofre en cooldown: ${cooldownSec}s restantes.`);
       return {
@@ -56,7 +62,6 @@ export class SotanoCofreCommandModule extends BaseCommandModule {
       };
     }
 
-    const text = context.interactionHelper.messageText(response);
     const earned = parseSotanoCofreEarnings(text);
 
     if (earned !== null) {

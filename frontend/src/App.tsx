@@ -22,6 +22,7 @@ import {
   setStoredAuthToken,
   sotanoApi,
 } from './api';
+import { MoneyProgressBar } from './components/MoneyProgressBar';
 import { Badge } from './components/ui/badge';
 import { Button } from './components/ui/button';
 import { TooltipProvider } from './components/ui/tooltip';
@@ -490,6 +491,14 @@ export default function App() {
                 </Button>
               </div>
             </div>
+
+            {/* Global Animated Top Money Progress Bar */}
+            <MoneyProgressBar
+              userId={authUser.id}
+              accounts={socket.accounts}
+              sotanoBalances={socket.sotanoBalances}
+              casinoStats={socket.casinoStats}
+            />
           </header>
 
           {/* Persistent Captcha Alert Banner */}

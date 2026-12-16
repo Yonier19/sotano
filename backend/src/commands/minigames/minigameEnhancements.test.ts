@@ -35,7 +35,17 @@ import {
   extractOfficialAnswerFromResult,
   isIrrelevantSotanoMessage,
   normalizeMinigameKey,
+  parseSotanoCooldownMs,
 } from './minigame-answers.js';
+import {
+  DEFAULT_SOTANO_COFRE_INTERVAL_SEC,
+  SOTANO_COFRE_COMMAND_ID,
+} from '../sotano-cofre/sotanoCofreCommand.js';
+import {
+  DEFAULT_SOTANO_WORK_INTERVAL_SEC,
+  SOTANO_WORK_COMMAND_ID,
+} from '../sotano-work/sotanoWorkCommand.js';
+import { DEFAULT_GEMINI_TIMEOUT_MS } from '../../services/geminiSolver.js';
 import {
   DEFAULT_MINIGAME_ANSWER_DELAY_MS,
   MinigameAutoResponder,
@@ -896,6 +906,541 @@ describe('Farmea Minigames Enhancements (13 Trivia Seed, 1000ms Delay, 20s Auto-
       expect(egyptItem?.source).toBe('manual');
     } finally {
       await app.close();
+    }
+  });
+
+  it('6) deduplicates concurrent MESSAGE_CREATE / MESSAGE_UPDATE calls during async MongoDB lookups so answers are never sent twice', async () => {
+    const { entries, models } = createMinigameMongoMock();
+    entries.push({
+      category: 'trivia',
+      normalizedQuestion: normalizeMinigameKey('trivia', '¿Cuál es el río más largo de América?'),
+      question: '¿Cuál es el río más largo de América?',
+      answer: 'Amazonas',
+      source: 'manual',
+    });
+
+    // Simulate realistic async Atlas latency (25ms) to expose any race condition before await resolves
+    const originalFindOne = models.MinigameEntry.findOne!;
+    models.MinigameEntry.findOne = async (filter) => {
+      await new Promise((r) => setTimeout(r, 25));
+      return originalFindOne(filter);
+    };
+
+    const mongoPersistence = new MongoPersistenceService({ enabled: true, models });
+    const findSpy = vi.spyOn(mongoPersistence, 'findMinigameEntry');
+
+    const repo = new LocalRepository({
+      configFilePath: path.join(tempDir, 'state-dedup.json'),
+      secretStore: new InMemorySecretStore(),
+    });
+    await repo.init();
+    const account = makeAccount();
+    const mgCommands = makeMinigameCommands();
+    await repo.updateState((s) => ({
+      ...s,
+      dryRun: true,
+      accounts: [account],
+      commands: mgCommands,
+    }));
+
+    const responder = new MinigameAutoResponder({
+      dictionaryStore: new MinigameDictionaryStore({
+        filePath: path.join(tempDir, 'minigames-dedup.json'),
+        initialDictionary: { trivia: {}, emoji: {}, pelicula: {}, anime: {} },
+      }),
+      mongoPersistence,
+      geminiSolver: async () => ({ answer: null }),
+      answerDelayMs: 50,
+    });
+
+    const sent: string[] = [];
+    const makeCtx = () =>
+      createCommandContext({
+        account,
+        command: mgCommands[0]!,
+        repository: repo,
+        liveLogStore: new LiveLogStore(),
+        diagnosticEngine: new DiagnosticEngine(),
+        minigameResponder: responder,
+        interactionHelper: new InteractionHelper(),
+        autoRepairManager: new DefaultAutoRepairManager(),
+        missionManager: new DefaultMissionManager(),
+        sendMessage: async (content) => {
+          sent.push(content);
+          return null;
+        },
+        waitForNekotinaResponse: async () => null,
+      });
+
+    const incomingQuestion: BotMessage = {
+      id: 'race-msg-999',
+      channelId: account.channelId,
+      authorId: '777000999',
+      authorBot: true,
+      content: '🌍 Trivia de Cultura General\nPregunta: ¿Cuál es el río más largo de América?',
+      embeds: [],
+    };
+
+    // Fire 3 concurrent calls (simulating subscribeToMessageEvents + waitForNekotinaResponse + processIncomingMessage)
+    const [r1, r2, r3] = await Promise.all([
+      responder.handleMessageEvent('MESSAGE_CREATE', incomingQuestion, makeCtx()),
+      responder.handleMessageEvent('MESSAGE_CREATE', incomingQuestion, makeCtx()),
+      responder.handleMessageEvent('MESSAGE_CREATE', incomingQuestion, makeCtx()),
+    ]);
+
+    expect([r1, r2, r3].filter((r) => r.answered)).toHaveLength(1);
+    expect([r1, r2, r3].filter((r) => r.skippedReason === 'duplicate-message')).toHaveLength(2);
+    expect(findSpy).toHaveBeenCalledTimes(1);
+    expect(sent).toEqual(['Amazonas']);
+
+    // Follow-up MESSAGE_UPDATE for the same message ID must also be skipped
+    const rUpdate = await responder.handleMessageEvent('MESSAGE_UPDATE', incomingQuestion, makeCtx());
+    expect(rUpdate.answered).toBe(false);
+    expect(rUpdate.skippedReason).toBe('duplicate-message');
+    expect(sent).toEqual(['Amazonas']);
+  });
+
+  it('7) blocks the next command in the same channel while a previous command is awaiting a response / sending its minigame answer', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+
+    const repo = new LocalRepository({
+      configFilePath: path.join(tempDir, 'state-gate.json'),
+      secretStore: new InMemorySecretStore(),
+    });
+    await repo.init();
+
+    const account = makeAccount({ id: 'acc-gate', channelId: 'chan-gate-1' });
+    await repo.setAccountToken(account.id, 'test-token-gate');
+
+    const registry = createDefaultCommandRegistry();
+    const triviaCmd = registry.get(SOTANO_TRIVIA_COMMAND_ID)!.defaultCommand();
+    triviaCmd.enabled = true;
+    triviaCmd.intervalSec = 300;
+
+    const workCmd = registry.get('sotano-work')!.defaultCommand();
+    workCmd.enabled = true;
+    workCmd.intervalSec = 300;
+
+    await repo.updateState((s) => ({
+      ...s,
+      dryRun: false,
+      settings: {
+        ...s.settings,
+        sotanoBotId: '777000999',
+        allowedBotIds: ['777000999'],
+      },
+      accounts: [account],
+      commands: [triviaCmd, workCmd],
+    }));
+
+    const liveLogs = new LiveLogStore();
+    const schedule = new ScheduleStateStore();
+    const diagnostics = new DiagnosticEngine();
+    const sentMessages: string[] = [];
+
+    const responder = new MinigameAutoResponder({
+      dictionaryStore: new MinigameDictionaryStore({
+        filePath: path.join(tempDir, 'minigames-gate.json'),
+        initialDictionary: { trivia: {}, emoji: {}, pelicula: {}, anime: {} },
+      }),
+      geminiSolver: async () => ({ answer: null }),
+      answerDelayMs: 1_000,
+    });
+
+    const engine = new DiscordAccountEngine({
+      accountId: account.id,
+      repository: repo,
+      liveLogStore: liveLogs,
+      scheduleStateStore: schedule,
+      commandRegistry: registry,
+      interactionHelper: new NetworkInteractionHelper({
+        dryRun: () => false,
+        liveLogStore: liveLogs,
+        diagnosticEngine: diagnostics,
+      }),
+      autoRepairManager: new HybridAutoRepairManager(),
+      golemManager: new GolemManager(),
+      extraLifeManager: new ExtraLifeManager(),
+      missionManager: new NetworkMissionManager({ diagnosticEngine: diagnostics }),
+      diagnosticEngine: diagnostics,
+      minigameResponder: responder,
+      typingDelayMsRange: [0, 0],
+      dispatchCadenceMs: 5_000,
+      fetchFn: async (url, init) => {
+        if (url.endsWith('/messages')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { content?: string };
+          if (body.content) sentMessages.push(body.content);
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ id: `sent-${sentMessages.length}`, channel_id: account.channelId, content: body.content ?? '' }),
+          };
+        }
+        return { ok: true, status: 204, text: async () => '' };
+      },
+    });
+
+    // Stub connectGateway so unit test drives Gateway events directly without network sockets
+    vi.spyOn(engine, 'connectGateway').mockResolvedValue(undefined);
+
+    try {
+      await engine.start();
+
+      // At T=2s, *trivia fires first (stagger=2s). *work is scheduled for T=5s (stagger=5s).
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(sentMessages).toEqual(['*trivia']);
+      expect(engine.isChannelAwaitingResponse(account.channelId)).toBe(true);
+
+      // Advance to T=7s (past *work's T=5s timer AND the 5s dispatcher tick!) while SótanoBot hasn't answered yet
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(sentMessages).toEqual(['*trivia']); // *work MUST NOT interrupt *trivia!
+
+      // Now SótanoBot sends the trivia question -> Farmea starts 1000ms answer delay
+      const questionPromise = engine.handleDispatchEvent('MESSAGE_CREATE', {
+        id: 'gate-trivia-q1',
+        channel_id: account.channelId,
+        author: { id: '777000999', bot: true },
+        content: '🌍 Trivia de Cultura General\nPregunta: ¿Quién es el autor de La Odisea?',
+        embeds: [],
+      });
+
+      // After 500ms (still inside 1000ms delay), neither Homero nor *work has been sent
+      await vi.advanceTimersByTimeAsync(500);
+      expect(sentMessages).toEqual(['*trivia']);
+      expect(engine.isChannelAwaitingResponse(account.channelId)).toBe(true);
+
+      // Finish the 1000ms delay -> "Homero" is sent!
+      await vi.advanceTimersByTimeAsync(600);
+      await questionPromise;
+      expect(sentMessages).toEqual(['*trivia', 'Homero']);
+
+      // SótanoBot confirms result -> releases post-answer settle window immediately
+      await engine.handleDispatchEvent('MESSAGE_CREATE', {
+        id: 'gate-trivia-res1',
+        channel_id: account.channelId,
+        author: { id: '777000999', bot: true },
+        content: '🎉 ¡Correcto! Era Homero (+2,500 Sotcoins).',
+        embeds: [],
+      });
+      expect(engine.isChannelAwaitingResponse(account.channelId)).toBe(false);
+
+      // Next 5-second dispatcher tick now dispatches *work cleanly AFTER *trivia + Homero finished!
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(sentMessages).toEqual(['*trivia', 'Homero', '*work']);
+    } finally {
+      await engine.stop();
+    }
+  });
+
+  it('8) auto-learns Frieren on MESSAGE_UPDATE "⏰ Tiempo agotado. Era Frieren." without sending any chat reply, tracks processedQuestionIds, and runs *anime through fast 8s Gemini', async () => {
+    const { entries, models } = createMinigameMongoMock();
+    const mongoPersistence = new MongoPersistenceService({ enabled: true, models });
+
+    const repo = new LocalRepository({
+      configFilePath: path.join(tempDir, 'state-frieren.json'),
+      secretStore: new InMemorySecretStore(),
+    });
+    await repo.init();
+    const account = makeAccount({ id: 'acc-frieren', channelId: 'chan-frieren' });
+    const mgCommands = makeMinigameCommands();
+    await repo.updateState((s) => ({
+      ...s,
+      dryRun: true,
+      accounts: [account],
+      commands: mgCommands,
+    }));
+
+    const liveLogs = new LiveLogStore();
+    const diagnostics = new DiagnosticEngine();
+    const dictStore = new MinigameDictionaryStore({
+      filePath: path.join(tempDir, 'minigames-frieren.json'),
+      initialDictionary: { trivia: {}, emoji: {}, pelicula: {}, anime: {} },
+    });
+
+    const geminiCalls: Array<{ category: string; question: string; timeoutMs?: number }> = [];
+    const geminiMock = vi.fn().mockImplementation(async (params) => {
+      geminiCalls.push({
+        category: params.category,
+        question: params.question,
+        timeoutMs: params.timeoutMs,
+      });
+      // First question (Frieren) returns null to test timeout auto-learning; second (Haikyuu) returns fast answer
+      if (params.question.toLowerCase().includes('voleibol')) {
+        return { answer: 'Haikyuu' };
+      }
+      return { answer: null, error: 'Gemini timeout (8s)' };
+    });
+
+    const responder = new MinigameAutoResponder({
+      dictionaryStore: dictStore,
+      mongoPersistence,
+      geminiSolver: geminiMock,
+      answerDelayMs: 10,
+    });
+
+    const sent: string[] = [];
+    const makeCtx = () =>
+      createCommandContext({
+        account,
+        command: mgCommands[3]!, // sotano-anime
+        repository: repo,
+        liveLogStore: liveLogs,
+        diagnosticEngine: diagnostics,
+        minigameResponder: responder,
+        interactionHelper: new InteractionHelper(),
+        autoRepairManager: new DefaultAutoRepairManager(),
+        missionManager: new DefaultMissionManager(),
+        sendMessage: async (content) => {
+          sent.push(content);
+          return null;
+        },
+        waitForNekotinaResponse: async () => null,
+      });
+
+    expect(DEFAULT_GEMINI_TIMEOUT_MS).toBe(8_000);
+
+    // 1. Unknown *anime question arrives (Frieren) -> Gemini called with 8s timeout, fails cleanly
+    const frierenQuestionMsg: BotMessage = {
+      id: 'anime-frieren-msg-1',
+      channelId: account.channelId,
+      authorId: '777000999',
+      authorBot: true,
+      content: '',
+      embeds: [
+        {
+          title: '📺 Adivina el Anime',
+          description:
+            '🔎 Pista: Una maga elfa inmortal viaja tras la muerte de sus antiguos compañeros héroes para comprender a los humanos.\n⏳ Escribe tu respuesta (20s)',
+        },
+      ],
+    };
+
+    const rCreate = await responder.handleMessageEvent('MESSAGE_CREATE', frierenQuestionMsg, makeCtx());
+    expect(rCreate.answered).toBe(false);
+    expect(geminiCalls).toHaveLength(1);
+    expect(geminiCalls[0]).toMatchObject({
+      category: 'anime',
+      timeoutMs: 8_000,
+    });
+    expect(sent).toHaveLength(0);
+
+    // 2. Repeated MESSAGE_UPDATE of the SAME question ID (without result yet) is ignored by processedQuestionIds
+    const rEditSame = await responder.handleMessageEvent(
+      'MESSAGE_UPDATE',
+      {
+        ...frierenQuestionMsg,
+        embeds: [
+          {
+            title: '📺 Adivina el Anime',
+            description:
+              '🔎 Pista: Una maga elfa inmortal viaja tras la muerte de sus antiguos compañeros héroes para comprender a los humanos.\n⏳ Quedan 10s',
+          },
+        ],
+      },
+      makeCtx(),
+    );
+    expect(rEditSame.answered).toBe(false);
+    expect(rEditSame.skippedReason).toBe('duplicate-message');
+    expect(geminiCalls).toHaveLength(1);
+    expect(sent).toHaveLength(0);
+
+    // 3. SótanoBot edits the message (`MESSAGE_UPDATE`) with `⏰ Tiempo agotado. Era Frieren.`
+    // Must save Frieren in MongoDB (`source: "auto-learned"`) and NEVER send any message to Discord!
+    const rTimeoutEdit = await responder.handleMessageEvent(
+      'MESSAGE_UPDATE',
+      {
+        id: 'anime-frieren-msg-1',
+        channelId: account.channelId,
+        authorId: '777000999',
+        authorBot: true,
+        content: '⏰ Tiempo agotado. Era Frieren.',
+        embeds: [
+          {
+            title: '📺 Adivina el Anime',
+            description:
+              '🔎 Pista: Una maga elfa inmortal viaja tras la muerte de sus antiguos compañeros héroes para comprender a los humanos.\n⏰ Tiempo agotado. Era Frieren.',
+          },
+        ],
+      },
+      makeCtx(),
+    );
+    await mongoPersistence.flush();
+
+    expect(rTimeoutEdit.answered).toBe(false);
+    expect(rTimeoutEdit.skippedReason).toBe('result-message');
+    expect(rTimeoutEdit.learnedAnswer).toBe('Frieren');
+    expect(sent).toHaveLength(0); // NEVER replied on a finished MESSAGE_UPDATE!
+
+    const savedFrieren = entries.find(
+      (e) => e.category === 'anime' && e.answer === 'Frieren' && e.source === 'auto-learned',
+    );
+    expect(savedFrieren).toBeDefined();
+
+    // 4. Finished result banners without Era (¡Excelente, ¡Acertaste, ¡Correcto, Incorrecto, Fallaste)
+    // must ALSO return immediately without sending any chat reply
+    for (const finishedText of [
+      '🎉 ¡Excelente @Yonier!',
+      '✅ ¡Acertaste la respuesta!',
+      '🎉 ¡Correcto!',
+      '❌ Incorrecto.',
+      '❌ Fallaste.',
+    ]) {
+      const rFin = await responder.handleMessageEvent(
+        'MESSAGE_UPDATE',
+        {
+          id: `fin-${finishedText}`,
+          channelId: account.channelId,
+          authorId: '777000999',
+          authorBot: true,
+          content: finishedText,
+          embeds: [],
+        },
+        makeCtx(),
+      );
+      expect(rFin.answered).toBe(false);
+      expect(rFin.skippedReason).toBe('result-message');
+    }
+    expect(sent).toHaveLength(0);
+
+    // 5. New *anime question (Haikyuu) flows fast through Gemini (8s timeout) and replies cleanly
+    const rHaikyuu = await responder.handleMessageEvent(
+      'MESSAGE_CREATE',
+      {
+        id: 'anime-haikyuu-msg-2',
+        channelId: account.channelId,
+        authorId: '777000999',
+        authorBot: true,
+        content:
+          '📺 Adivina el Anime\n🔎 Pista: Un estudiante bajito apasionado por el voleibol entra al equipo de Karasuno.\n⏳ Escribe tu respuesta (20s)',
+        embeds: [],
+      },
+      makeCtx(),
+    );
+    expect(rHaikyuu.answered).toBe(true);
+    expect(rHaikyuu.answer).toBe('Haikyuu');
+    expect(rHaikyuu.answerSource).toBe('gemini');
+    expect(sent).toEqual(['Haikyuu']);
+  });
+
+  it('9) defaults *work and *cofre to 305s and reprograms nextRunAt in memory & MongoDB on SótanoBot cooldown "debes esperar 4m 34s"', async () => {
+    expect(DEFAULT_SOTANO_WORK_INTERVAL_SEC).toBe(305);
+    expect(DEFAULT_SOTANO_COFRE_INTERVAL_SEC).toBe(305);
+
+    const parsedCooldownMs = parseSotanoCooldownMs(
+      '⏳ @Yonier, debes esperar 4m 34s para volver a usar este comando',
+    );
+    expect(parsedCooldownMs).toBe((4 * 60 + 34 + 3) * 1000); // 277,000ms
+
+    const { models } = createMinigameMongoMock();
+    const persistedSchedules: Array<{ filter: Record<string, unknown>; update: Record<string, unknown> }> = [];
+    models.AccountProfile.updateOne = async (filter, update) => {
+      persistedSchedules.push({ filter, update });
+      return { matchedCount: 1 };
+    };
+
+    const mongoPersistence = new MongoPersistenceService({ enabled: true, models });
+    const schedule = new ScheduleStateStore();
+    const detachSchedule = mongoPersistence.attachScheduleListener(schedule);
+
+    const repo = new LocalRepository({
+      configFilePath: path.join(tempDir, 'state-cooldown.json'),
+      secretStore: new InMemorySecretStore(),
+    });
+    await repo.init();
+
+    const account = makeAccount({ id: 'acc-cd', channelId: 'chan-cd-1' });
+    const registry = createDefaultCommandRegistry();
+    const workCmd = registry.get(SOTANO_WORK_COMMAND_ID)!.defaultCommand();
+    const cofreCmd = registry.get(SOTANO_COFRE_COMMAND_ID)!.defaultCommand();
+    expect(workCmd.intervalSec).toBe(305);
+    expect(cofreCmd.intervalSec).toBe(305);
+
+    workCmd.enabled = true;
+    cofreCmd.enabled = true;
+
+    await repo.updateState((s) => ({
+      ...s,
+      dryRun: true,
+      settings: {
+        ...s.settings,
+        sotanoBotId: '777000999',
+        allowedBotIds: ['777000999'],
+      },
+      accounts: [account],
+      commands: [workCmd, cofreCmd],
+    }));
+
+    const liveLogs = new LiveLogStore();
+    const diagnostics = new DiagnosticEngine();
+    const engine = new DiscordAccountEngine({
+      accountId: account.id,
+      repository: repo,
+      liveLogStore: liveLogs,
+      scheduleStateStore: schedule,
+      commandRegistry: registry,
+      interactionHelper: new NetworkInteractionHelper({
+        dryRun: () => true,
+        liveLogStore: liveLogs,
+        diagnosticEngine: diagnostics,
+      }),
+      autoRepairManager: new HybridAutoRepairManager(),
+      golemManager: new GolemManager(),
+      extraLifeManager: new ExtraLifeManager(),
+      missionManager: new NetworkMissionManager({ diagnosticEngine: diagnostics }),
+      diagnosticEngine: diagnostics,
+    });
+
+    try {
+      await engine.start();
+
+      // Sub-5min interval overrides on *work / *cofre are lifted to 305s minimum
+      expect(
+        engine.resolveEffectiveIntervalSec(
+          { ...account, commandOverrides: { 'sotano-work': { intervalSec: 60 } } },
+          workCmd,
+        ),
+      ).toBe(305);
+      expect(
+        engine.resolveEffectiveIntervalSec(
+          { ...account, commandOverrides: { 'sotano-cofre': { intervalSec: 120 } } },
+          cofreCmd,
+        ),
+      ).toBe(305);
+
+      // Simulate *work being sent (recorded as lastSentCommandByChannel)
+      await engine.runCommandNow(SOTANO_WORK_COMMAND_ID);
+
+      // SótanoBot responds with real cooldown: "⏳ @Yonier, debes esperar 4m 34s para volver a usar este comando"
+      const beforeCooldown = Date.now();
+      await engine.handleDispatchEvent('MESSAGE_CREATE', {
+        id: 'sotano-cd-msg-1',
+        channel_id: account.channelId,
+        author: { id: '777000999', bot: true },
+        content: '⏳ @Yonier, debes esperar 4m 34s para volver a usar este comando',
+        embeds: [],
+      });
+      await mongoPersistence.flush();
+
+      const updatedNextRunAt = schedule.getNextRun(account.id, SOTANO_WORK_COMMAND_ID);
+      expect(updatedNextRunAt).not.toBeNull();
+      const expectedMs = (4 * 60 + 34 + 3) * 1000;
+      expect(updatedNextRunAt! - beforeCooldown).toBeGreaterThanOrEqual(expectedMs - 1_500);
+      expect(updatedNextRunAt! - beforeCooldown).toBeLessThanOrEqual(expectedMs + 2_500);
+
+      // Verify MongoDB persistence received the updated nextRunAt for sotano-work
+      expect(
+        persistedSchedules.some((call) => {
+          const $set = (call.update.$set ?? {}) as Record<string, unknown>;
+          return (
+            call.filter.accountId === account.id &&
+            call.filter['commands.commandId'] === SOTANO_WORK_COMMAND_ID &&
+            $set['commands.$.nextRunAt'] === updatedNextRunAt
+          );
+        }),
+      ).toBe(true);
+    } finally {
+      detachSchedule();
+      await engine.stop();
     }
   });
 });

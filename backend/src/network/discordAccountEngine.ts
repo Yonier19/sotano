@@ -2,8 +2,18 @@ import WebSocket from 'ws';
 import {
   extractMinigameRawText,
   extractOfficialAnswerFromResult,
+  isMinigameResultMessage,
+  parseSotanoCooldownMs,
   parseSotanoMinigameMessage,
 } from '../commands/minigames/minigame-answers.js';
+import {
+  DEFAULT_SOTANO_COFRE_INTERVAL_SEC,
+  SOTANO_COFRE_COMMAND_ID,
+} from '../commands/sotano-cofre/sotanoCofreCommand.js';
+import {
+  DEFAULT_SOTANO_WORK_INTERVAL_SEC,
+  SOTANO_WORK_COMMAND_ID,
+} from '../commands/sotano-work/sotanoWorkCommand.js';
 import { MinigameAutoResponder } from '../commands/minigames/minigameCommand.js';
 import {
   createCommandContext,
@@ -149,6 +159,12 @@ export class DiscordAccountEngine {
   private readonly commandTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly scheduledIntervalSecByCommand = new Map<string, number>();
   private readonly inFlightCommands = new Set<string>();
+  private readonly inFlightByChannel = new Map<string, Set<string>>();
+  private readonly channelQuietUntil = new Map<string, number>();
+  private readonly lastSentCommandByChannel = new Map<
+    string,
+    { commandId: string; commandText: string; sentAt: number }
+  >();
   private readonly readyQueue: string[] = [];
   private roundRobinCursor = 0;
   private lastDispatchedAt = 0;
@@ -292,6 +308,9 @@ export class DiscordAccountEngine {
     this.clearCommandTimers();
     this.scheduledIntervalSecByCommand.clear();
     this.inFlightCommands.clear();
+    this.inFlightByChannel.clear();
+    this.channelQuietUntil.clear();
+    this.lastSentCommandByChannel.clear();
     this.readyQueue.length = 0;
 
     if (includeDispatcher && this.dispatcherTimer) {
@@ -379,8 +398,53 @@ export class DiscordAccountEngine {
     }
   }
 
+  private markChannelCommandStart(channelId: string, commandId: string): void {
+    if (!channelId) return;
+    let active = this.inFlightByChannel.get(channelId);
+    if (!active) {
+      active = new Set<string>();
+      this.inFlightByChannel.set(channelId, active);
+    }
+    active.add(commandId);
+  }
+
+  private markChannelCommandEnd(channelId: string, commandId: string): void {
+    if (!channelId) return;
+    const active = this.inFlightByChannel.get(channelId);
+    if (!active) return;
+    active.delete(commandId);
+    if (active.size === 0) {
+      this.inFlightByChannel.delete(channelId);
+    }
+  }
+
+  /**
+   * Returns true while a previous command in `channelId` is still waiting for a bot response,
+   * clicking interactive buttons, waiting the 1000ms minigame reply delay, or settling its answer.
+   * Prevents the next command from firing prematurely and hijacking SótanoBot's collector.
+   */
+  isChannelAwaitingResponse(channelId: string): boolean {
+    if (!channelId) return false;
+    const inFlight = this.inFlightByChannel.get(channelId);
+    if (inFlight && inFlight.size > 0) return true;
+    if (this.pendingWaiters.some((w) => w.channelId === channelId)) return true;
+    if (this.minigameResponder.hasActiveInFlightForChannel(channelId)) return true;
+    const quietUntil = this.channelQuietUntil.get(channelId) ?? 0;
+    if (quietUntil > Date.now()) return true;
+    if (quietUntil > 0) {
+      this.channelQuietUntil.delete(channelId);
+    }
+    return false;
+  }
+
   private dispatchNextReadyCommand(activeIds?: string[]): boolean {
     if (!this.running || this.readyQueue.length === 0) return false;
+
+    const profile = this.getAccountProfile();
+    if (!profile || !profile.enabled || profile.pausedByCaptcha) return false;
+
+    const effectiveCommands = this.getEffectiveCommands(profile);
+    const commandById = new Map(effectiveCommands.map((c) => [c.id, c]));
 
     const allowedSet = activeIds ? new Set(activeIds) : null;
     const queueLen = this.readyQueue.length;
@@ -396,6 +460,16 @@ export class DiscordAccountEngine {
       }
 
       if (this.inFlightCommands.has(candidateId)) {
+        continue;
+      }
+
+      const candidateCmd = commandById.get(candidateId);
+      const targetChannelId = candidateCmd
+        ? resolveAccountCommand(profile, candidateCmd).channelId
+        : profile.channelId;
+
+      if (this.isChannelAwaitingResponse(targetChannelId)) {
+        // Keep candidate queued until the previous command in this channel finishes its response
         continue;
       }
 
@@ -439,12 +513,17 @@ export class DiscordAccountEngine {
     if (!this.running || this.isDryRun()) {
       return;
     }
-    // Guard against double simultaneous connections
+    // Guard against double simultaneous connections BEFORE any async await
     if (this.connectionState === 'CONNECTING' || this.connectionState === 'CONNECTED') {
       return;
     }
 
+    this.connectionState = 'CONNECTING';
     const token = await this.deps.repository.getAccountToken(this.accountId);
+    if (!this.running || this.isDryRun()) {
+      this.connectionState = 'IDLE';
+      return;
+    }
     if (!token) {
       this.getLogger('gateway').error(
         `No se encontró token cifrado para cuenta ${this.accountId}; conexión omitida.`,
@@ -459,7 +538,6 @@ export class DiscordAccountEngine {
       return;
     }
 
-    this.connectionState = 'CONNECTING';
     this.lastSequence = null;
     this.heartbeatAcked = true;
 
@@ -467,10 +545,12 @@ export class DiscordAccountEngine {
     this.ws = ws;
 
     ws.on('open', () => {
+      if (this.ws !== ws) return;
       this.getLogger('gateway').info('WebSocket Gateway v10 abierto.');
     });
 
     ws.on('message', (data) => {
+      if (this.ws !== ws) return;
       try {
         const payload = JSON.parse(String(data)) as GatewayPayload;
         void this.handleGatewayPayload(payload, token);
@@ -485,6 +565,7 @@ export class DiscordAccountEngine {
     });
 
     ws.on('close', (code, reason) => {
+      if (this.ws !== ws) return;
       if (this.heartbeatTimer) {
         clearInterval(this.heartbeatTimer);
         this.heartbeatTimer = null;
@@ -513,6 +594,7 @@ export class DiscordAccountEngine {
     });
 
     ws.on('error', (err) => {
+      if (this.ws !== ws) return;
       this.getLogger('gateway').error(`Error de Gateway: ${err.message}`);
       this.deps.diagnosticEngine.recordError('gateway', 'WebSocket error', err.message, {
         accountId: this.accountId,
@@ -691,9 +773,13 @@ export class DiscordAccountEngine {
         ...this.deps.repository.getAllowedBotIds(),
       ]);
       const hasExplicitSotanoId = this.deps.repository.currentState.settings.sotanoBotId.trim().length > 0;
+      const rawMinigameText = extractMinigameRawText(message);
+      if (rawMinigameText && isMinigameResultMessage(rawMinigameText)) {
+        this.channelQuietUntil.delete(message.channelId);
+      }
       const isSotanoMinigameText =
         parseSotanoMinigameMessage(message) !== null ||
-        extractOfficialAnswerFromResult(extractMinigameRawText(message)) !== null;
+        extractOfficialAnswerFromResult(rawMinigameText) !== null;
       const isAllowedAuthor =
         !message.authorId ||
         allowedBots.has(message.authorId) ||
@@ -788,6 +874,37 @@ export class DiscordAccountEngine {
 
     if (profile.pausedByCaptcha) {
       return;
+    }
+
+    // 1b. Parse real SótanoBot cooldown responses (`⏳ @..., debes esperar Xm Ys para volver a usar este comando`)
+    // and immediately synchronize `nextRunAt` in memory (ScheduleStateStore + timer) and MongoDB.
+    const rawIncomingText = extractMinigameRawText(message);
+    const sotanoCooldownMs = rawIncomingText ? parseSotanoCooldownMs(rawIncomingText) : null;
+    if (sotanoCooldownMs !== null && message.channelId) {
+      const lastCmd = this.lastSentCommandByChannel.get(message.channelId);
+      if (lastCmd && Date.now() - lastCmd.sentAt <= 60_000) {
+        const nowMs = Date.now();
+        const nextRunAt = nowMs + sotanoCooldownMs;
+        const waitSec = Math.round(sotanoCooldownMs / 1000);
+        this.deps.scheduleStateStore.recordExecutionOutcome({
+          accountId: this.accountId,
+          commandId: lastCmd.commandId,
+          executedAt: nowMs,
+          success: true,
+          status: 'cooldown',
+          reason: `Cooldown real SótanoBot: reprogramado en ${waitSec}s`,
+          nextRunAt,
+        });
+        this.scheduleCommandAtTimestamp(lastCmd.commandId, nextRunAt, lastCmd.commandText, true);
+        this.getLogger('scheduler').warn(
+          `⏳ Cooldown real de SótanoBot para ${lastCmd.commandText}: reprogramado en ${waitSec}s.`,
+          {
+            commandId: lastCmd.commandId,
+            cooldownMs: sotanoCooldownMs,
+            nextRunAt,
+          },
+        );
+      }
     }
 
     // 2. Handle ExtraLife loss and SótanoBotAPP minigames (with Gemini fallback) in parallel,
@@ -929,10 +1046,18 @@ export class DiscordAccountEngine {
   /**
    * Strict effective interval resolution:
    * `account.commandOverrides[cmd.id]?.intervalSec ?? cmd.intervalSec` (never defaultIntervalSec).
+   * Enforces the 305s minimum (5m + 5s margin) for SótanoBot `*work` and `*cofre` when configured below 5m.
    */
   resolveEffectiveIntervalSec(profile: AccountProfile, command: BotCommand): number {
     const overrideInterval = profile.commandOverrides[command.id]?.intervalSec;
-    return overrideInterval !== undefined ? overrideInterval : command.intervalSec;
+    const rawInterval = overrideInterval !== undefined ? overrideInterval : command.intervalSec;
+    if (command.id === SOTANO_WORK_COMMAND_ID && rawInterval < 300) {
+      return DEFAULT_SOTANO_WORK_INTERVAL_SEC;
+    }
+    if (command.id === SOTANO_COFRE_COMMAND_ID && rawInterval < 300) {
+      return DEFAULT_SOTANO_COFRE_INTERVAL_SEC;
+    }
+    return rawInterval;
   }
 
   private scheduleInitialCommands(): void {
@@ -1194,6 +1319,14 @@ export class DiscordAccountEngine {
     }
 
     this.inFlightCommands.add(commandId);
+    this.markChannelCommandStart(resolved.channelId, commandId);
+    if (resolved.channelId) {
+      this.lastSentCommandByChannel.set(resolved.channelId, {
+        commandId: command.id,
+        commandText: resolved.commandText,
+        sentAt: Date.now(),
+      });
+    }
     const module = this.deps.commandRegistry.resolve(resolved.command);
     const context = this.buildCommandContext(profile, command);
 
@@ -1215,6 +1348,12 @@ export class DiscordAccountEngine {
           }, this.commandExecutionTimeoutMs);
         }),
       ]);
+
+      // After answering a live minigame, allow a brief settle window (released early on result message)
+      // so SótanoBot registers the answer cleanly before the next command enters the same channel.
+      if (!this.isDryRun() && result.metadata?.answered === true && resolved.channelId) {
+        this.channelQuietUntil.set(resolved.channelId, Date.now() + 1_500);
+      }
 
       const completedAt = Date.now();
       const isSuccess = result.status === 'ok' || result.status === 'cooldown';
@@ -1241,8 +1380,10 @@ export class DiscordAccountEngine {
             this.getEffectiveCommands(freshProfile).find((c) => c.id === command.id) ?? command;
           const freshIntervalSec = this.resolveEffectiveIntervalSec(freshProfile, freshCommand);
           const nextDelaySec =
-            result.status === 'cooldown' && result.cooldownRemainingSec !== undefined
-              ? Math.max(freshIntervalSec, result.cooldownRemainingSec)
+            result.status === 'cooldown' &&
+            result.cooldownRemainingSec !== undefined &&
+            result.cooldownRemainingSec > 0
+              ? result.cooldownRemainingSec
               : result.nextDelaySec !== undefined && result.nextDelaySec > 0
                 ? result.nextDelaySec
                 : freshIntervalSec;
@@ -1304,6 +1445,7 @@ export class DiscordAccountEngine {
       }
     } finally {
       this.inFlightCommands.delete(commandId);
+      this.markChannelCommandEnd(resolved.channelId, commandId);
       if (executionTimer) {
         clearTimeout(executionTimer);
       }
@@ -1357,6 +1499,14 @@ export class DiscordAccountEngine {
       }
 
       let executionTimer: ReturnType<typeof setTimeout> | null = null;
+      this.markChannelCommandStart(resolved.channelId, commandId);
+      if (resolved.channelId) {
+        this.lastSentCommandByChannel.set(resolved.channelId, {
+          commandId: finalCommand.id,
+          commandText: context.commandText,
+          sentAt: Date.now(),
+        });
+      }
       try {
         return await Promise.race([
           module.execute(context),
@@ -1379,6 +1529,7 @@ export class DiscordAccountEngine {
         });
         return { status: 'error', message: detail };
       } finally {
+        this.markChannelCommandEnd(resolved.channelId, commandId);
         if (executionTimer) {
           clearTimeout(executionTimer);
         }

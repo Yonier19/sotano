@@ -179,6 +179,9 @@ export class MinigameAutoResponder extends EventEmitter {
   private readonly lastQuestionTtlMs: number;
   private readonly useBuiltinDictionary: boolean;
   private readonly answeredMessageKeys = new Set<string>();
+  private readonly processedQuestionIds = new Set<string>();
+  private readonly inFlightMessageKeys = new Set<string>();
+  private readonly inFlightChannels = new Map<string, number>();
   private readonly reportedUnknownKeys = new Set<string>();
   private readonly inFlightGeminiKeys = new Set<string>();
   private readonly pendingQuestions = new Map<string, UnknownMinigameQuestionEvent>();
@@ -217,6 +220,15 @@ export class MinigameAutoResponder extends EventEmitter {
     return Array.from(this.pendingQuestions.values()).sort((a, b) =>
       b.detectedAt.localeCompare(a.detectedAt),
     );
+  }
+
+  /**
+   * Returns true while a minigame answer is currently being looked up (MongoDB/Gemini)
+   * or waiting its async 1000ms delivery delay in `channelId`.
+   */
+  hasActiveInFlightForChannel(channelId: string): boolean {
+    if (!channelId) return false;
+    return (this.inFlightChannels.get(channelId) ?? 0) > 0;
   }
 
   private pruneExpiredChannelQuestions(now: number = Date.now()): void {
@@ -318,17 +330,10 @@ export class MinigameAutoResponder extends EventEmitter {
       };
     }
 
-    // Early silent filter: ignore economy / non-minigame SótanoBot messages
-    // (unless they carry an official `Era <respuesta>` result or are an exact minigame prompt)
-    if (isIrrelevantSotanoMessage(message)) {
-      return {
-        detected: false,
-        type: null,
-        answered: false,
-        skippedReason: 'irrelevant-sotano',
-      };
-    }
-
+    // 0. Check finished round / result messages FIRST (e.g. `Tiempo agotado`, `¡Excelente`,
+    // `¡Acertaste`, `¡Correcto`, `Incorrecto`, `Fallaste`, or `Era <respuesta>`):
+    // execute ONLY passive auto-learning and return immediately — NEVER answer a finished round,
+    // even when SótanoBot edits (`MESSAGE_UPDATE`) the original question embed with the result.
     if (isMinigameResultMessage(rawText)) {
       const officialAnswer = extractOfficialAnswerFromResult(rawText);
       const lastQuestion = message.channelId
@@ -407,6 +412,16 @@ export class MinigameAutoResponder extends EventEmitter {
       };
     }
 
+    // Early silent filter: ignore economy / non-minigame SótanoBot messages
+    if (isIrrelevantSotanoMessage(message)) {
+      return {
+        detected: false,
+        type: null,
+        answered: false,
+        skippedReason: 'irrelevant-sotano',
+      };
+    }
+
     const parsedExact = parseSotanoMinigameMessage(message);
     const detectedFromMessage = parsedExact?.category ?? detectMinigameType(message);
     const preferredType = detectedFromMessage ?? options.expectedType ?? null;
@@ -450,7 +465,12 @@ export class MinigameAutoResponder extends EventEmitter {
     }
 
     const dedupKey = `${context.account.id}:${message.id || rawText.slice(0, 64)}`;
-    if (this.answeredMessageKeys.has(dedupKey)) {
+    const questionIdKey = message.id ? `${context.account.id}:${message.id}` : null;
+    if (
+      this.answeredMessageKeys.has(dedupKey) ||
+      this.inFlightMessageKeys.has(dedupKey) ||
+      (questionIdKey !== null && this.processedQuestionIds.has(questionIdKey))
+    ) {
       return {
         detected: true,
         type: effectiveType,
@@ -459,99 +479,117 @@ export class MinigameAutoResponder extends EventEmitter {
       };
     }
 
-    // 1. Priority #1: Built-in dictionary compiled directly into source code (`BUILTIN_MINIGAMES`)
-    if (builtinMatch) {
-      this.rememberBounded(this.answeredMessageKeys, dedupKey);
-      return this.deliverAnswer({
-        type: builtinMatch.type,
-        answer: builtinMatch.answer,
-        matchedKey: builtinMatch.matchedKey,
-        matchMode: `builtin:${builtinMatch.matchMode}`,
-        answerSource: 'builtin',
-        eventType,
-        message,
-        context,
-      });
+    // Record this SótanoBot question message ID immediately so each question is only attempted
+    // ONCE (ignoring any subsequent MESSAGE_UPDATE edits of the same prompt).
+    if (questionIdKey !== null) {
+      this.rememberBounded(this.processedQuestionIds, questionIdKey);
     }
 
-    // 2. Priority #2: Direct MongoDB Atlas lookup (`MinigameEntry`) for manually added / auto-learned answers
-    if (this.mongoPersistence?.isActive() && !this.customDictionary) {
-      try {
-        const dbEntry = await this.mongoPersistence.findMinigameEntry(effectiveType, compactQuestion);
-        if (dbEntry?.answer) {
-          this.rememberBounded(this.answeredMessageKeys, dedupKey);
-          await this.dictionaryStore
-            .upsertEntry(effectiveType, dbEntry.question, dbEntry.answer)
-            .catch(() => undefined);
-          return this.deliverAnswer({
-            type: effectiveType,
-            answer: dbEntry.answer,
-            matchedKey: dbEntry.question,
-            matchMode: 'mongodb',
-            answerSource: 'mongodb',
-            eventType,
-            message,
-            context,
-          });
-        }
-      } catch {
-        // Non-fatal: fall through to hot cache / Gemini fallback
-      }
+    // Acquire synchronous in-flight lock BEFORE any async lookup (MongoDB / Gemini / disk I/O)
+    // so concurrent callers (subscribeToMessageEvents, waitForNekotinaResponse, processIncomingMessage)
+    // can never send duplicate answers for the same Discord message.
+    this.inFlightMessageKeys.add(dedupKey);
+    const trackedChannelId = message.channelId || context.channelId;
+    if (trackedChannelId) {
+      this.inFlightChannels.set(
+        trackedChannelId,
+        (this.inFlightChannels.get(trackedChannelId) ?? 0) + 1,
+      );
     }
-
-    if (match) {
-      this.rememberBounded(this.answeredMessageKeys, dedupKey);
-      return this.deliverAnswer({
-        type: match.type,
-        answer: match.answer,
-        matchedKey: match.matchedKey,
-        matchMode: match.matchMode,
-        answerSource: 'cache',
-        eventType,
-        message,
-        context,
-      });
-    }
-
-    // 2b. Direct MongoDB lookup fallback when customDictionary was provided
-    if (this.mongoPersistence?.isActive() && this.customDictionary) {
-      try {
-        const dbEntry = await this.mongoPersistence.findMinigameEntry(effectiveType, compactQuestion);
-        if (dbEntry?.answer) {
-          this.rememberBounded(this.answeredMessageKeys, dedupKey);
-          this.customDictionary[effectiveType][dbEntry.question] = dbEntry.answer;
-          return this.deliverAnswer({
-            type: effectiveType,
-            answer: dbEntry.answer,
-            matchedKey: dbEntry.question,
-            matchMode: 'mongodb',
-            answerSource: 'mongodb',
-            eventType,
-            message,
-            context,
-          });
-        }
-      } catch {
-        // Non-fatal: proceed to Gemini fallback / manual learning
-      }
-    }
-
-    // 2. Gemini fallback when question is not yet cached in MongoDB / dictionary
-    const normKey = normalizeMinigameKey(effectiveType, compactQuestion) || compactQuestion.toLowerCase();
-    const geminiLockKey = `${context.account.id}:${effectiveType}:${message.id || normKey}`;
-
-    if (this.inFlightGeminiKeys.has(geminiLockKey)) {
-      return {
-        detected: true,
-        type: effectiveType,
-        answered: false,
-        skippedReason: 'duplicate-message',
-      };
-    }
-
-    this.inFlightGeminiKeys.add(geminiLockKey);
     try {
-      const enabledButtons = context.interactionHelper.findEnabledButtons(message);
+      // 1. Priority #1: Built-in dictionary compiled directly into source code (`BUILTIN_MINIGAMES`)
+      if (builtinMatch) {
+        this.rememberBounded(this.answeredMessageKeys, dedupKey);
+        return await this.deliverAnswer({
+          type: builtinMatch.type,
+          answer: builtinMatch.answer,
+          matchedKey: builtinMatch.matchedKey,
+          matchMode: `builtin:${builtinMatch.matchMode}`,
+          answerSource: 'builtin',
+          eventType,
+          message,
+          context,
+        });
+      }
+
+      // 2. Priority #2: Direct MongoDB Atlas lookup (`MinigameEntry`) for manually added / auto-learned answers
+      if (this.mongoPersistence?.isActive() && !this.customDictionary) {
+        try {
+          const dbEntry = await this.mongoPersistence.findMinigameEntry(effectiveType, compactQuestion);
+          if (dbEntry?.answer) {
+            this.rememberBounded(this.answeredMessageKeys, dedupKey);
+            await this.dictionaryStore
+              .upsertEntry(effectiveType, dbEntry.question, dbEntry.answer)
+              .catch(() => undefined);
+            return await this.deliverAnswer({
+              type: effectiveType,
+              answer: dbEntry.answer,
+              matchedKey: dbEntry.question,
+              matchMode: 'mongodb',
+              answerSource: 'mongodb',
+              eventType,
+              message,
+              context,
+            });
+          }
+        } catch {
+          // Non-fatal: fall through to hot cache / Gemini fallback
+        }
+      }
+
+      if (match) {
+        this.rememberBounded(this.answeredMessageKeys, dedupKey);
+        return await this.deliverAnswer({
+          type: match.type,
+          answer: match.answer,
+          matchedKey: match.matchedKey,
+          matchMode: match.matchMode,
+          answerSource: 'cache',
+          eventType,
+          message,
+          context,
+        });
+      }
+
+      // 2b. Direct MongoDB lookup fallback when customDictionary was provided
+      if (this.mongoPersistence?.isActive() && this.customDictionary) {
+        try {
+          const dbEntry = await this.mongoPersistence.findMinigameEntry(effectiveType, compactQuestion);
+          if (dbEntry?.answer) {
+            this.rememberBounded(this.answeredMessageKeys, dedupKey);
+            this.customDictionary[effectiveType][dbEntry.question] = dbEntry.answer;
+            return await this.deliverAnswer({
+              type: effectiveType,
+              answer: dbEntry.answer,
+              matchedKey: dbEntry.question,
+              matchMode: 'mongodb',
+              answerSource: 'mongodb',
+              eventType,
+              message,
+              context,
+            });
+          }
+        } catch {
+          // Non-fatal: proceed to Gemini fallback / manual learning
+        }
+      }
+
+      // 3. Gemini fallback when question is not yet cached in MongoDB / dictionary
+      const normKey = normalizeMinigameKey(effectiveType, compactQuestion) || compactQuestion.toLowerCase();
+      const geminiLockKey = `${context.account.id}:${effectiveType}:${message.id || normKey}`;
+
+      if (this.inFlightGeminiKeys.has(geminiLockKey)) {
+        return {
+          detected: true,
+          type: effectiveType,
+          answered: false,
+          skippedReason: 'duplicate-message',
+        };
+      }
+
+      this.inFlightGeminiKeys.add(geminiLockKey);
+      try {
+        const enabledButtons = context.interactionHelper.findEnabledButtons(message);
         const buttonOptions = enabledButtons
           .map((b) => b.label?.trim() ?? '')
           .filter((label) => label.length > 0);
@@ -654,69 +692,80 @@ export class MinigameAutoResponder extends EventEmitter {
         this.inFlightGeminiKeys.delete(geminiLockKey);
       }
 
-    // 3. Unknown question fallback (Gemini unavailable or failed): log into Terminal 3 & emit live-learning WS event
-    const unknownKey = `${effectiveType}::${message.id || extractedQuestion.toLowerCase()}`;
-    if (!this.reportedUnknownKeys.has(unknownKey)) {
-      this.rememberBounded(this.reportedUnknownKeys, unknownKey);
-      const shortTitle = compactQuestion.slice(0, 90);
-      const suggestedEntry = `${JSON.stringify(compactQuestion)}: "TU_RESPUESTA_AQUI",`;
-      const detail = `Pregunta nueva sin respuesta en minigames-db.json | tipo=${effectiveType} | evento=${eventType} | texto="${compactQuestion.slice(
-        0,
-        350,
-      )}" | agregar: ${suggestedEntry}`;
+      // 4. Unknown question fallback (Gemini unavailable or failed): log into Terminal 3 & emit live-learning WS event
+      const unknownKey = `${effectiveType}::${message.id || extractedQuestion.toLowerCase()}`;
+      if (!this.reportedUnknownKeys.has(unknownKey)) {
+        this.rememberBounded(this.reportedUnknownKeys, unknownKey);
+        const shortTitle = compactQuestion.slice(0, 90);
+        const suggestedEntry = `${JSON.stringify(compactQuestion)}: "TU_RESPUESTA_AQUI",`;
+        const detail = `Pregunta nueva sin respuesta en minigames-db.json | tipo=${effectiveType} | evento=${eventType} | texto="${compactQuestion.slice(
+          0,
+          350,
+        )}" | agregar: ${suggestedEntry}`;
 
-      context.logger.warn(`[minigames:${effectiveType}] Pregunta no encontrada: "${shortTitle}"`, {
-        minigameType: effectiveType,
-        extractedQuestion: compactQuestion,
-        suggestedEntry,
-      });
+        context.logger.warn(`[minigames:${effectiveType}] Pregunta no encontrada: "${shortTitle}"`, {
+          minigameType: effectiveType,
+          extractedQuestion: compactQuestion,
+          suggestedEntry,
+        });
 
-      context.diagnosticEngine?.recordMissingFeature(
-        `minigames:${effectiveType}`,
-        `Pregunta sin respuesta (${effectiveType}): ${shortTitle}`,
-        detail,
-        {
-          accountId: context.account.id,
-          commandId: MINIGAME_COMMAND_ID_BY_TYPE[effectiveType],
-          sample: {
-            type: effectiveType,
-            eventType,
-            messageId: message.id,
-            extractedQuestion: compactQuestion,
-            rawText,
-            suggestedEntry,
+        context.diagnosticEngine?.recordMissingFeature(
+          `minigames:${effectiveType}`,
+          `Pregunta sin respuesta (${effectiveType}): ${shortTitle}`,
+          detail,
+          {
+            accountId: context.account.id,
+            commandId: MINIGAME_COMMAND_ID_BY_TYPE[effectiveType],
+            sample: {
+              type: effectiveType,
+              eventType,
+              messageId: message.id,
+              extractedQuestion: compactQuestion,
+              rawText,
+              suggestedEntry,
+            },
           },
-        },
-      );
+        );
 
-      const enabledButtons = context.interactionHelper.findEnabledButtons(message);
-      const pendingEvent: UnknownMinigameQuestionEvent = {
-        id: `unk-${crypto.randomBytes(5).toString('hex')}`,
-        category: effectiveType,
-        questionText: compactQuestion,
-        channelId: message.channelId,
-        accountId: context.account.id,
-        messageId: message.id,
-        detectedAt: new Date().toISOString(),
-        buttons:
-          enabledButtons.length > 0
-            ? enabledButtons.map((b) => ({ label: b.label, custom_id: b.custom_id }))
-            : undefined,
-      };
-      this.pendingQuestions.set(pendingEvent.id, pendingEvent);
-      if (this.pendingQuestions.size > 50) {
-        const oldestKey = this.pendingQuestions.keys().next().value;
-        if (oldestKey) this.pendingQuestions.delete(oldestKey);
+        const enabledButtons = context.interactionHelper.findEnabledButtons(message);
+        const pendingEvent: UnknownMinigameQuestionEvent = {
+          id: `unk-${crypto.randomBytes(5).toString('hex')}`,
+          category: effectiveType,
+          questionText: compactQuestion,
+          channelId: message.channelId,
+          accountId: context.account.id,
+          messageId: message.id,
+          detectedAt: new Date().toISOString(),
+          buttons:
+            enabledButtons.length > 0
+              ? enabledButtons.map((b) => ({ label: b.label, custom_id: b.custom_id }))
+              : undefined,
+        };
+        this.pendingQuestions.set(pendingEvent.id, pendingEvent);
+        if (this.pendingQuestions.size > 50) {
+          const oldestKey = this.pendingQuestions.keys().next().value;
+          if (oldestKey) this.pendingQuestions.delete(oldestKey);
+        }
+        this.emit('unknownQuestion', pendingEvent);
       }
-      this.emit('unknownQuestion', pendingEvent);
-    }
 
-    return {
-      detected: true,
-      type: effectiveType,
-      answered: false,
-      unknownQuestion: extractedQuestion,
-    };
+      return {
+        detected: true,
+        type: effectiveType,
+        answered: false,
+        unknownQuestion: extractedQuestion,
+      };
+    } finally {
+      this.inFlightMessageKeys.delete(dedupKey);
+      if (trackedChannelId) {
+        const remaining = (this.inFlightChannels.get(trackedChannelId) ?? 1) - 1;
+        if (remaining <= 0) {
+          this.inFlightChannels.delete(trackedChannelId);
+        } else {
+          this.inFlightChannels.set(trackedChannelId, remaining);
+        }
+      }
+    }
   }
 
   private async deliverAnswer(params: {
@@ -906,7 +955,7 @@ abstract class BaseSotanoMinigameCommandModule extends BaseCommandModule {
         if (incoming.channelId !== context.channelId) return;
         if (isIrrelevantSotanoMessage(incoming)) return;
 
-        if (parseSotanoMinigameMessage(incoming) === null) {
+        if (parseSotanoMinigameMessage(incoming) === null && detectMinigameType(incoming) === null) {
           const cooldownSec = context.interactionHelper.detectCooldownSec(incoming);
           if (cooldownSec !== null) {
             context.logger.warn(
