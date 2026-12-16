@@ -37,6 +37,10 @@ export const BUILTIN_MINIGAMES: BuiltinMinigamesMap = {
     '¿Qué órgano del cuerpo humano produce la insulina?': 'Páncreas',
     '¿Quién escribió Romeo y Julieta?': 'William Shakespeare',
     '¿Cuál es el océano más grande de la Tierra?': 'Océano Pacífico',
+    '¿Quién fue el primer presidente de los Estados Unidos?': 'George Washington',
+    '¿Cuál es el mineral más duro conocido en la naturaleza?': 'Diamante',
+    '¿Qué instrumento se usa para medir terremotos?': 'Sismógrafo',
+    '¿En qué país está la Torre inclinada de Pisa?': 'Italia',
   },
   pelicula: {
     'Un ex-marine parapléjico controla un cuerpo biológico azul en el planeta Pandora.': 'Avatar',

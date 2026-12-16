@@ -115,7 +115,7 @@ export interface FootballConfig {
   };
 }
 
-export type RuletaBetType = 'rojo' | 'negro' | 'par' | 'impar' | 'custom';
+export type RuletaBetType = 'rojo' | 'negro' | 'verde' | 'par' | 'impar' | 'custom';
 
 export interface RuletaConfig {
   betType: RuletaBetType;
@@ -124,6 +124,7 @@ export interface RuletaConfig {
   buttonKeywords: {
     rojo: string[];
     negro: string[];
+    verde?: string[];
     par: string[];
     impar: string[];
   };

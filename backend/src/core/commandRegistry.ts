@@ -40,6 +40,13 @@ import {
   SotanoSupervivenciaCommandModule,
 } from '../commands/sotano-events/sotanoEventsCommands.js';
 import {
+  SotanoBuscaminasCommandModule,
+  SotanoDadosCommandModule,
+  SotanoJuegosCommandModule,
+  SotanoPptCommandModule,
+  SotanoSlotsCommandModule,
+} from '../commands/sotano-casino-games/sotanoCasinoGamesCommands.js';
+import {
   SotanoBuyCommandModule,
   SotanoShopCommandModule,
 } from '../commands/sotano-shop/sotanoShopCommands.js';
@@ -155,6 +162,11 @@ export function createDefaultCommandRegistry(): CommandRegistry {
     .register(new BlackjackCommandModule())
     .register(new FootballCommandModule())
     .register(new RuletaCommandModule())
+    .register(new SotanoJuegosCommandModule())
+    .register(new SotanoBuscaminasCommandModule())
+    .register(new SotanoSlotsCommandModule())
+    .register(new SotanoDadosCommandModule())
+    .register(new SotanoPptCommandModule())
     .register(new SotanoWorkCommandModule())
     .register(new SotanoDailyCommandModule())
     .register(new SotanoCofreCommandModule())

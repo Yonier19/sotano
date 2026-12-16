@@ -254,10 +254,42 @@ function computeMasterSwitchFlags(commands: BotCommand[], account: AccountProfil
 }
 
 function sanitizeMinIntervalSec(commandId: string, intervalSec: number): number {
-  if ((commandId === 'sotano-work' || commandId === 'sotano-cofre') && intervalSec < 300) {
+  if (
+    (commandId === 'sotano-work' ||
+      commandId === 'sotano-cofre' ||
+      commandId === 'sotano-slots' ||
+      commandId === 'sotano-dados' ||
+      commandId === 'sotano-ppt') &&
+    intervalSec < 300
+  ) {
     return 305;
   }
+  if (commandId === 'sotano-buscaminas' && intervalSec < 3600) {
+    return 3605;
+  }
   return intervalSec;
+}
+
+/**
+ * Non-destructive merge: appends only newly introduced default commands (always `enabled: false`)
+ * without ever deleting or modifying existing commands, intervals, toggles, tokens, or channels.
+ */
+function mergeMissingDefaultCommands(
+  existing: BotCommand[],
+  defaults: BotCommand[],
+): BotCommand[] {
+  const existingIds = new Set(existing.map((c) => c.id));
+  const merged = existing.map((cmd) => ({
+    ...cmd,
+    intervalSec: sanitizeMinIntervalSec(cmd.id, cmd.intervalSec),
+  }));
+  for (const def of defaults) {
+    if (!existingIds.has(def.id)) {
+      merged.push({ ...def, enabled: false });
+      existingIds.add(def.id);
+    }
+  }
+  return merged;
 }
 
 function buildAccountCommandStates(
@@ -458,7 +490,7 @@ export class MongoPersistenceService {
       const baseState = u.appState
         ? AppStateSchema.safeParse(u.appState)
         : null;
-      const mergedState: AppState = baseState?.success
+      const rawMergedState: AppState = baseState?.success
         ? {
             ...baseState.data,
             accounts:
@@ -471,6 +503,10 @@ export class MongoPersistenceService {
             commands: defaultCommands,
             accounts: ownedAccounts.slice(0, MAX_ACCOUNTS).map(toAccountProfile),
           });
+      const mergedState: AppState = {
+        ...rawMergedState,
+        commands: mergeMissingDefaultCommands(rawMergedState.commands, defaultCommands),
+      };
 
       hydratedUsers.push({
         id: u.userId,
@@ -767,10 +803,7 @@ export class MongoPersistenceService {
 
     const mergedState: AppState = {
       ...rawMergedState,
-      commands: rawMergedState.commands.map((cmd) => ({
-        ...cmd,
-        intervalSec: sanitizeMinIntervalSec(cmd.id, cmd.intervalSec),
-      })),
+      commands: mergeMissingDefaultCommands(rawMergedState.commands, defaultCommands),
     };
 
     return {
@@ -1157,9 +1190,15 @@ export class MongoPersistenceService {
                 name: entry.commandId,
                 commandText: entry.commandId,
                 intervalSec:
-                  entry.commandId === 'sotano-work' || entry.commandId === 'sotano-cofre'
-                    ? 305
-                    : 60,
+                  entry.commandId === 'sotano-buscaminas'
+                    ? 3605
+                    : entry.commandId === 'sotano-work' ||
+                        entry.commandId === 'sotano-cofre' ||
+                        entry.commandId === 'sotano-slots' ||
+                        entry.commandId === 'sotano-dados' ||
+                        entry.commandId === 'sotano-ppt'
+                      ? 305
+                      : 60,
                 botTarget: entry.commandId.startsWith('sotano-') ? 'Sotano' : 'Nekotina',
                 enabled: true,
                 autoConfirmButton: false,

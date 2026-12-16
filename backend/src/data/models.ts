@@ -226,12 +226,13 @@ export const FootballConfigSchema = z.object({
 
 export type FootballConfig = z.infer<typeof FootballConfigSchema>;
 
-export const RuletaBetTypeSchema = z.enum(['rojo', 'negro', 'par', 'impar', 'custom']);
+export const RuletaBetTypeSchema = z.enum(['rojo', 'negro', 'verde', 'par', 'impar', 'custom']);
 export type RuletaBetType = z.infer<typeof RuletaBetTypeSchema>;
 
 export const RuletaButtonKeywordsSchema = z.object({
   rojo: z.array(z.string().trim().min(1)).default(['rojo', 'red']),
   negro: z.array(z.string().trim().min(1)).default(['negro', 'black']),
+  verde: z.array(z.string().trim().min(1)).default(['verde', 'green', '0']),
   par: z.array(z.string().trim().min(1)).default(['par', 'even']),
   impar: z.array(z.string().trim().min(1)).default(['impar', 'odd']),
 });

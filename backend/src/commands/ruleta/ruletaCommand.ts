@@ -43,7 +43,7 @@ export class RuletaCommandModule extends BaseCommandModule {
       intervalSec: this.defaultIntervalSec,
       enabled: false,
       autoConfirmButton: true,
-      buttonKeywords: ['rojo', 'negro', 'par', 'impar'],
+      buttonKeywords: ['rojo', 'negro', 'verde', 'par', 'impar'],
       buttonCustomIds: [],
       chainAfterId: null,
       chainDelayMinSec: 0,

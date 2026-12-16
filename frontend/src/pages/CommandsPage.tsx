@@ -69,7 +69,17 @@ import type {
   ScheduleSnapshot,
 } from '../types';
 
-const CASINO_IDS = new Set(['spaceman', 'blackjack', 'football', 'ruleta']);
+const CASINO_IDS = new Set([
+  'spaceman',
+  'blackjack',
+  'football',
+  'ruleta',
+  'sotano-juegos',
+  'sotano-buscaminas',
+  'sotano-slots',
+  'sotano-dados',
+  'sotano-ppt',
+]);
 const ECONOMY_IDS = new Set([
   'sotano-work',
   'sotano-daily',

@@ -705,7 +705,7 @@ describe('Farmea Minigames Enhancements (13 Trivia Seed, 1000ms Delay, 20s Auto-
   });
 
   it('5) prioritizes BUILTIN_MINIGAMES -> MongoDB -> Gemini with 1000ms delay and merges builtin (source: "builtin") with MongoDB in GET /api/minigames', async () => {
-    expect(Object.keys(BUILTIN_MINIGAMES.trivia)).toHaveLength(22);
+    expect(Object.keys(BUILTIN_MINIGAMES.trivia)).toHaveLength(26);
     expect(Object.keys(BUILTIN_MINIGAMES.pelicula)).toHaveLength(18);
     expect(Object.keys(BUILTIN_MINIGAMES.anime)).toHaveLength(16);
     expect(Object.keys(BUILTIN_MINIGAMES.emoji)).toHaveLength(10);
@@ -1815,5 +1815,197 @@ describe('Farmea Minigames Enhancements (13 Trivia Seed, 1000ms Delay, 20s Auto-
     expect(
       entries.some((e) => e.category === 'pelicula' && e.answer === 'Coco' && e.source === 'auto-learned'),
     ).toBe(true);
+  });
+
+  it('13) registers all SótanoBot casino/minigame defaults with safe cooldowns (305s / 3605s, disabled by default) and merges into existing MongoDB users without deleting prior settings', async () => {
+    // 1. Verify all 4 new trivia entries exist without deleting previous ones
+    expect(BUILTIN_MINIGAMES.trivia['¿Quién fue el primer presidente de los Estados Unidos?']).toBe(
+      'George Washington',
+    );
+    expect(BUILTIN_MINIGAMES.trivia['¿Cuál es el mineral más duro conocido en la naturaleza?']).toBe(
+      'Diamante',
+    );
+    expect(BUILTIN_MINIGAMES.trivia['¿Qué instrumento se usa para medir terremotos?']).toBe(
+      'Sismógrafo',
+    );
+    expect(BUILTIN_MINIGAMES.trivia['¿En qué país está la Torre inclinada de Pisa?']).toBe('Italia');
+
+    // 2. Verify all new & existing SótanoBot commands have exact cooldown defaults and start disabled
+    const registry = createDefaultCommandRegistry();
+    const defaults = registry.createDefaultCommands();
+    const byId = new Map(defaults.map((c) => [c.id, c]));
+
+    expect(byId.get('sotano-juegos')).toMatchObject({ commandText: '*juegos', enabled: false });
+    expect(byId.get('sotano-buscaminas')).toMatchObject({
+      commandText: '*buscaminas',
+      intervalSec: 3605,
+      enabled: false,
+    });
+    expect(byId.get('sotano-slots')).toMatchObject({
+      commandText: '*slots 100',
+      intervalSec: 305,
+      enabled: false,
+    });
+    expect(byId.get('sotano-dados')).toMatchObject({
+      commandText: '*dados 100',
+      intervalSec: 305,
+      enabled: false,
+    });
+    expect(byId.get('sotano-ppt')).toMatchObject({
+      commandText: '*ppt piedra 100',
+      intervalSec: 305,
+      enabled: false,
+    });
+    for (const id of [
+      'sotano-trivia',
+      'sotano-anime',
+      'sotano-pelicula',
+      'sotano-emoji',
+      'sotano-work',
+      'sotano-cofre',
+    ]) {
+      expect(byId.get(id)?.intervalSec).toBe(305);
+    }
+
+    // 3. Non-destructive MongoDB merge: existing user keeps enabled *work + custom interval, gets new commands as enabled: false
+    const { models } = createMinigameMongoMock();
+    const existingWork = { ...byId.get('sotano-work')!, enabled: true, intervalSec: 315 };
+    await models.User.create!({
+      userId: 'usr-existing-merge',
+      username: 'owner_merge',
+      usernameLower: 'owner_merge',
+      passwordHash: '$2a$10$dummyhash',
+      role: 'admin',
+      appState: {
+        version: 1,
+        updatedAt: new Date().toISOString(),
+        dryRun: false,
+        settings: {
+          prefix: '!',
+          targetBotId: '429457053791158281',
+          sotanoBotId: '777000999',
+          allowedBotIds: ['429457053791158281', '777000999'],
+          typingDelayMinMs: 450,
+          typingDelayMaxMs: 1250,
+          commandJitterSec: 2,
+          captchaSoundEnabled: true,
+          browserNotificationsEnabled: true,
+        },
+        accounts: [],
+        commands: [existingWork],
+        golem: {
+          enabled: false,
+          channelId: '',
+          checkIntervalMin: 15,
+          mineGolemCommand: '!golem mine',
+          fishGolemCommand: '!golem fish',
+          collectThresholdCount: 20,
+          collectThresholdPercent: 80,
+          autoReactivate: true,
+          keywords: ['golem'],
+          buttonKeywords: ['recolectar'],
+          buttonCustomIds: [],
+          cooldownSec: 60,
+          accountIds: [],
+        },
+        autoRepair: {
+          enabled: false,
+          commandText: '!repair',
+          mineThreshold: 20,
+          triggerKeywords: ['roto'],
+          cooldownSec: 60,
+          autoConfirmButton: true,
+          buttonKeywords: ['reparar'],
+          buttonCustomIds: [],
+        },
+        extraLife: {
+          enabled: false,
+          commandText: '!use vida',
+          fallbackCommandText: '!use 602',
+          autoBuy: false,
+          buyCommandText: '!buy 602',
+          triggerKeywords: ['vida extra'],
+          cooldownSec: 60,
+          autoConfirmButton: true,
+          buttonKeywords: ['usar'],
+          buttonCustomIds: [],
+        },
+        casino: {
+          betAmount: 500,
+          maxBet: 75000,
+          stopLossLimit: 5000,
+          cooldownBetweenGamesSec: 15,
+          spaceman: { targetMultiplier: 1.5, cashoutButtonKeywords: ['retirar'], cashoutCustomId: '' },
+          blackjack: {
+            standOn: 17,
+            hitKeywords: ['pedir'],
+            standKeywords: ['plantarse'],
+            hitCustomId: '',
+            standCustomId: '',
+            useBasicStrategy: true,
+          },
+          football: {
+            choice: 'local',
+            useCommandArg: false,
+            buttonKeywords: { local: ['local'], visitante: ['visitante'], empate: ['empate'] },
+          },
+          ruleta: {
+            betType: 'rojo',
+            customArg: '',
+            useButtons: true,
+            buttonKeywords: { rojo: ['rojo'], negro: ['negro'], par: ['par'], impar: ['impar'] },
+          },
+        },
+        sotanoEconomy: { autoDepositEnabled: true, keepWalletReserve: 1000 },
+      },
+      createdAt: new Date(),
+      lastActivityAt: new Date(),
+    });
+
+    const mongoPersistence = new MongoPersistenceService({ enabled: true, models });
+    const repo = new LocalRepository({
+      configFilePath: path.join(tempDir, 'state-merge-safe.json'),
+      secretStore: new InMemorySecretStore(),
+    });
+    await repo.init();
+    const userAuthStore = new UserAuthStore({
+      filePath: path.join(tempDir, 'users-merge-safe.json'),
+      secretStore: repo.getSecretStore(),
+    });
+    await userAuthStore.init();
+    const presetStore = new PresetStore({ filePath: path.join(tempDir, 'presets-merge-safe.json') });
+    await presetStore.init();
+    const dictStore = new MinigameDictionaryStore({
+      filePath: path.join(tempDir, 'mg-merge-safe.json'),
+      initialDictionary: { trivia: {}, emoji: {}, pelicula: {}, anime: {} },
+    });
+
+    await mongoPersistence.hydrateAll({
+      repository: repo,
+      userAuthStore,
+      presetStore,
+      minigameDictionaryStore: dictStore,
+      scheduleStateStore: new ScheduleStateStore(),
+      commandRegistry: registry,
+    });
+
+    const hydratedUser = userAuthStore.getUserRecordById('usr-existing-merge');
+    expect(hydratedUser).not.toBeNull();
+    // Existing *work setting is preserved intact
+    const hydratedWork = hydratedUser!.state.commands.find((c) => c.id === 'sotano-work');
+    expect(hydratedWork?.enabled).toBe(true);
+    expect(hydratedWork?.intervalSec).toBe(315);
+    // New commands were merged safely as enabled: false
+    for (const newId of [
+      'sotano-juegos',
+      'sotano-buscaminas',
+      'sotano-slots',
+      'sotano-dados',
+      'sotano-ppt',
+    ]) {
+      const mergedCmd = hydratedUser!.state.commands.find((c) => c.id === newId);
+      expect(mergedCmd).toBeDefined();
+      expect(mergedCmd?.enabled).toBe(false);
+    }
   });
 });

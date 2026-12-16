@@ -784,9 +784,9 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
     });
     const schedule = new ScheduleStateStore();
 
-    expect(INITIAL_MINIGAME_SEED).toHaveLength(66);
+    expect(INITIAL_MINIGAME_SEED).toHaveLength(70);
 
-    // Boot #1 -> inserts all 66 seed entries
+    // Boot #1 -> inserts all 70 seed entries
     const boot1 = await mongoPersistence.hydrateAll({
       repository: repo,
       userAuthStore,
@@ -797,8 +797,8 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
     });
     await mongoPersistence.flush();
 
-    expect(boot1.minigamesLoaded).toBe(66);
-    expect(entries).toHaveLength(66);
+    expect(boot1.minigamesLoaded).toBe(70);
+    expect(entries).toHaveLength(70);
     expect(dictStore.getCategory('pelicula')[INITIAL_MINIGAME_SEED[0]!.question]).toBe('Avatar');
     expect(dictStore.getCategory('trivia')['¿Quién compuso la Novena Sinfonía?']).toBe(
       'Ludwig van Beethoven',
@@ -811,6 +811,12 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
     );
     expect(dictStore.getCategory('trivia')['¿Cuál es el océano más grande de la Tierra?']).toBe(
       'Océano Pacífico',
+    );
+    expect(dictStore.getCategory('trivia')['¿Quién fue el primer presidente de los Estados Unidos?']).toBe(
+      'George Washington',
+    );
+    expect(dictStore.getCategory('trivia')['¿En qué país está la Torre inclinada de Pisa?']).toBe(
+      'Italia',
     );
     expect(dictStore.getCategory('trivia')['¿Quién es el autor de La Odisea?']).toBe('Homero');
     expect(dictStore.getCategory('trivia')['¿Quién pintó el Guernica?']).toBe('Pablo Picasso');
@@ -829,7 +835,7 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
       ],
     ).toBe('Boku No Hero Academia');
 
-    // Boot #2 -> must NOT create duplicates (still exactly 66 entries!)
+    // Boot #2 -> must NOT create duplicates (still exactly 70 entries!)
     const boot2 = await mongoPersistence.hydrateAll({
       repository: repo,
       userAuthStore,
@@ -840,8 +846,8 @@ describe('Gemini Minigame Fallback & Resilient 5-Second Continuous Dispatcher', 
     });
     await mongoPersistence.flush();
 
-    expect(boot2.minigamesLoaded).toBe(66);
-    expect(entries).toHaveLength(66);
+    expect(boot2.minigamesLoaded).toBe(70);
+    expect(entries).toHaveLength(70);
   });
 
   it('6) E2E through DiscordAccountEngine: answers plain-text SótanoBot trivia "🌍 Trivia de Cultura General\\nPregunta: ¿Quién pintó La última cena?" instantaneously via REST without 5s wait or typing delay, and solves+caches unknown question with Gemini without race conditions', async () => {

@@ -1,12 +1,18 @@
 import { useEffect, useState } from 'react';
 import {
+  Bomb,
+  Clock,
   Dices,
   Disc3,
   Edit3,
+  Gamepad2,
+  Hand,
+  ListChecks,
   Rocket,
   Save,
   ShieldAlert,
   Spade,
+  Sparkles,
   Trophy,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -507,6 +513,7 @@ export function CasinoSection({
                 <SelectContent>
                   <SelectItem value="rojo">Rojo</SelectItem>
                   <SelectItem value="negro">Negro</SelectItem>
+                  <SelectItem value="verde">Verde</SelectItem>
                   <SelectItem value="par">Par</SelectItem>
                   <SelectItem value="impar">Impar</SelectItem>
                   <SelectItem value="custom">Personalizado</SelectItem>
@@ -618,6 +625,112 @@ export function CasinoSection({
           </div>
         </Card>
       </div>
+
+      {/* Additional SótanoBot Casino & Games (*juegos, *buscaminas, *slots, *dados, *ppt) */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <Gamepad2 className="h-4 w-4 text-[#00F5D4]" />
+            Juegos Adicionales — SótanoBot
+          </CardTitle>
+          <CardDescription>
+            Desactivados por defecto para no apostar monedas automáticamente. Edita cada comando para
+            ajustar apuesta, opción (<code className="font-mono text-[#00F5D4]">piedra/papel/tijera</code>)
+            o intervalo.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
+          {(
+            [
+              {
+                id: 'sotano-juegos',
+                title: 'Consultar Juegos',
+                subtitle: 'Consulta los juegos de casino activos hoy',
+                badge: 'Info',
+                icon: ListChecks,
+                color: 'text-[#00F5D4]',
+              },
+              {
+                id: 'sotano-buscaminas',
+                title: 'Buscaminas',
+                subtitle: 'Encuentra diamantes y evita minas (máx. 50,000)',
+                badge: '1h · 3605s',
+                icon: Bomb,
+                color: 'text-rose-400',
+              },
+              {
+                id: 'sotano-slots',
+                title: 'Slots',
+                subtitle: 'Máquina tragamonedas con apuesta configurable',
+                badge: '5m · 305s',
+                icon: Sparkles,
+                color: 'text-amber-300',
+              },
+              {
+                id: 'sotano-dados',
+                title: 'Dados',
+                subtitle: 'Duelo de dados con apuesta configurable',
+                badge: '5m · 305s',
+                icon: Dices,
+                color: 'text-indigo-300',
+              },
+              {
+                id: 'sotano-ppt',
+                title: 'Piedra, Papel o Tijera',
+                subtitle: 'Duelo *ppt <piedra/papel/tijera> <apuesta>',
+                badge: '5m · 305s',
+                icon: Hand,
+                color: 'text-[#FF85AA]',
+              },
+            ] as const
+          ).map((meta) => {
+            const cmd = commands.find((c) => c.id === meta.id);
+            if (!cmd) return null;
+            const Icon = meta.icon;
+            return (
+              <div
+                key={meta.id}
+                className="flex flex-col justify-between gap-2.5 rounded-xl border border-white/10 bg-[#120E21] p-3.5"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <Icon className={`h-3.5 w-3.5 shrink-0 ${meta.color}`} />
+                      <h4 className="truncate text-xs font-semibold text-[#F4F0FF]">{meta.title}</h4>
+                    </div>
+                    <p className="mt-1 text-[11px] text-[#A699C9]">{meta.subtitle}</p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7 text-zinc-400 hover:text-zinc-100"
+                      onClick={() => onEditCommand(cmd)}
+                      title="Editar comando, apuesta o intervalo"
+                    >
+                      <Edit3 className="h-3.5 w-3.5" />
+                    </Button>
+                    <Switch
+                      checked={cmd.enabled}
+                      onCheckedChange={() => void onToggleGameCommand(cmd)}
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-1 text-[10px]">
+                  <code className="truncate rounded bg-[#0F0C1B] px-1.5 py-0.5 font-mono text-[#00F5D4]">
+                    {cmd.commandText}
+                  </code>
+                  <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-white/10 bg-[#1A162B] px-2 py-0.5 font-mono text-[#C8BCE6]">
+                    <Clock className="h-2.5 w-2.5 text-[#FF477E]" />
+                    {cmd.intervalSec}s · {meta.badge}
+                  </span>
+                </div>
+              </div>
+            );
+          })}
+        </CardContent>
+      </Card>
     </div>
   );
 }

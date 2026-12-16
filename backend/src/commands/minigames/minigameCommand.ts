@@ -37,7 +37,7 @@ export const SOTANO_EMOJI_COMMAND_ID = 'sotano-emoji';
 export const SOTANO_PELICULA_COMMAND_ID = 'sotano-pelicula';
 export const SOTANO_ANIME_COMMAND_ID = 'sotano-anime';
 
-export const DEFAULT_MINIGAME_INTERVAL_SEC = 300;
+export const DEFAULT_MINIGAME_INTERVAL_SEC = 305;
 export const DEFAULT_MINIGAME_ROUND_TIMEOUT_MS = 20_000;
 export const ACTIVE_MINIGAME_LOCK_TTL_MS = 20_000;
 export const MAX_GEMINI_REPLY_WINDOW_MS = 18_000;
