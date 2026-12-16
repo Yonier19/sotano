@@ -705,10 +705,10 @@ describe('Farmea Minigames Enhancements (13 Trivia Seed, 1000ms Delay, 20s Auto-
   });
 
   it('5) prioritizes BUILTIN_MINIGAMES -> MongoDB -> Gemini with 1000ms delay and merges builtin (source: "builtin") with MongoDB in GET /api/minigames', async () => {
-    expect(Object.keys(BUILTIN_MINIGAMES.trivia)).toHaveLength(19);
-    expect(Object.keys(BUILTIN_MINIGAMES.pelicula)).toHaveLength(9);
-    expect(Object.keys(BUILTIN_MINIGAMES.anime)).toHaveLength(10);
-    expect(Object.keys(BUILTIN_MINIGAMES.emoji)).toHaveLength(7);
+    expect(Object.keys(BUILTIN_MINIGAMES.trivia)).toHaveLength(21);
+    expect(Object.keys(BUILTIN_MINIGAMES.pelicula)).toHaveLength(15);
+    expect(Object.keys(BUILTIN_MINIGAMES.anime)).toHaveLength(14);
+    expect(Object.keys(BUILTIN_MINIGAMES.emoji)).toHaveLength(9);
 
     const { entries, models } = createMinigameMongoMock();
     // Seed only 1 custom MongoDB entry (NOT in BUILTIN_MINIGAMES)

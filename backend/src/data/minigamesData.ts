@@ -34,6 +34,8 @@ export const BUILTIN_MINIGAMES: BuiltinMinigamesMap = {
     '¿Cuál es el elemento químico con símbolo Fe?': 'Hierro',
     '¿Cuál es el país más poblado del mundo actualmente?': 'India',
     '¿Cuál es el país más pequeño del mundo?': 'Ciudad del Vaticano',
+    '¿Qué órgano del cuerpo humano produce la insulina?': 'Páncreas',
+    '¿Quién escribió Romeo y Julieta?': 'William Shakespeare',
   },
   pelicula: {
     'Un ex-marine parapléjico controla un cuerpo biológico azul en el planeta Pandora.': 'Avatar',
@@ -53,6 +55,18 @@ export const BUILTIN_MINIGAMES: BuiltinMinigamesMap = {
       'Jurassic Park',
     'El patriarca de una familia mafiosa de Nueva York transfiere el control de su imperio clandestino a su hijo.':
       'El Padrino',
+    'Un boxeador humilde de Filadelfia recibe la oportunidad de pelear por el título mundial de peso pesado.':
+      'Rocky',
+    'Un hacker descubre que el mundo en el que vive es una simulación creada por máquinas.':
+      'Matrix',
+    'Un ladrón entra en los sueños de las personas para robar o implantar ideas en su subconsciente.':
+      'Inception',
+    'Un anciano ata miles de globos a su casa para volar hasta las Cataratas del Paraíso en Sudamérica.':
+      'Up',
+    'Un ciborg asesino es enviado desde el futuro para proteger o eliminar a Sarah Connor.':
+      'Terminator',
+    'El físico J. Robert Oppenheimer lidera el Proyecto Manhattan para desarrollar la primera bomba atómica.':
+      'Oppenheimer',
   },
   anime: {
     'Dos hermanos alquimistas buscan la Piedra Filosofal tras perder partes de sus cuerpos.':
@@ -75,6 +89,14 @@ export const BUILTIN_MINIGAMES: BuiltinMinigamesMap = {
       'Assassination Classroom',
     'Un guerrero solitario con una espada gigante porta la Marca del Sacrificio en un mundo oscuro.':
       'Berserk',
+    'Un cazador de rango E recibe un sistema secreto que le permite subir de nivel él solo.':
+      'Solo Leveling',
+    'Huérfanos descubren que su adorable orfanato es en realidad una granja para alimentar demonios.':
+      'The Promised Neverland',
+    'Un universitario sufre un ataque y se convierte en mitad humano y mitad devorador de carne.':
+      'Tokyo Ghoul',
+    'Una chica que cree en fantasmas y un chico que cree en alienígenas se enfrentan a fenómenos paranormales.':
+      'Dandadan',
   },
   emoji: {
     '🦇 🚗 🃏 🌃': 'Batman',
@@ -84,6 +106,8 @@ export const BUILTIN_MINIGAMES: BuiltinMinigamesMap = {
     '🧱 🗡️ 🐎 💀': 'Shingeki No Kyojin',
     '📓 🍎 💀 🖊️': 'Death Note',
     '⚡ 👓 🧙‍♂️ 🧹': 'Harry Potter',
+    '🐼 🥟 🥋 🐉': 'Kung Fu Panda',
+    '🧪 🪨 🚀 🥬': 'Dr. Stone',
   },
 };
 
